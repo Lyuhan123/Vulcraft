@@ -14,6 +14,11 @@ public class AutoIndexBuffer {
     public static final int U16_MAX_VERTEX_COUNT = 65536;
     public static final int QUAD_U16_MAX_INDEX_COUNT = U16_MAX_VERTEX_COUNT * 3 / 2;
 
+    // TEMP DIAGNOSTIC (IDXDIAG=1).
+    private static final boolean IDX_DIAG =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("IDXDIAG", false);
+    private static int idxDiagCount;
+
     int vertexCount;
     int drawType;
     IndexBuffer indexBuffer;
@@ -51,6 +56,20 @@ public class AutoIndexBuffer {
             default -> throw new IllegalArgumentException("Unsupported drawType: %s".formatted(this.drawType));
         }
 
+        final int dbgSize = buffer.capacity();
+        // TEMP DIAGNOSTIC (IDXDIAG=1): dump the head of every generated index
+        // buffer. The index data seen in a RenderDoc capture did not match what
+        // genQuadIndices() writes, so verify what actually gets uploaded.
+        if (IDX_DIAG && idxDiagCount < 12) {
+            idxDiagCount++;
+            final StringBuilder sb = new StringBuilder();
+            final int n = Math.min(12, buffer.remaining() / indexType.size);
+            for (int i = 0; i < n; i++) {
+                sb.append(indexType == IndexBuffer.IndexType.UINT16
+                        ? buffer.getShort(i * 2) : buffer.getInt(i * 4)).append(' ');
+            }
+        }
+
         int size = buffer.capacity();
         this.indexBuffer = new IndexBuffer(size, MemoryTypes.GPU_MEM, indexType);
         this.indexBuffer.copyBuffer(buffer, buffer.remaining());
@@ -63,7 +82,6 @@ public class AutoIndexBuffer {
             // Grow geometrically, but always at least up to the requested size:
             // a plain doubling can still be too small for a single huge draw.
             int newVertexCount = Math.max(this.vertexCount * 2, vertexCount);
-            VulkanMod.LOGGER.info("Reallocating AutoIndexBuffer from {} to {}", this.vertexCount, newVertexCount);
 
             this.indexBuffer.scheduleFree();
             createIndexBuffer(newVertexCount);

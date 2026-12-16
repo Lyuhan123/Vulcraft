@@ -65,6 +65,7 @@ public class VkGlBuffer {
         if (target == GL_ARRAY_BUFFER) {
             VkGlBuffer glBuffer = arrayBufferBound;
             if (glBuffer != null) {
+                glBuffer.usage = usage;
                 glBuffer.copyData(byteBuffer);
                 lastUploadedArrayBuffer = glBuffer;
             }
@@ -242,4 +243,50 @@ public class VkGlBuffer {
         }
     }
 
+
+
+    /** GL per-target buffer bindings tracked by glBindBuffer. */
+    public static VkGlBuffer getBoundBuffer(int target) {
+        return switch (target) {
+            case GL_ARRAY_BUFFER -> arrayBufferBound;
+            case GL_PIXEL_PACK_BUFFER -> pixelPackBufferBound;
+            case GL_PIXEL_UNPACK_BUFFER -> pixelUnpackBufferBound;
+            default -> boundBuffer;
+        };
+    }
+
+    /** glGetBufferParameteri answered from the CPU mirror's state. */
+    public static int glGetBufferParameteri(int target, int pname) {
+        VkGlBuffer buffer = getBoundBuffer(target);
+        if (buffer == null)
+            return 0;
+        // GL_BUFFER_SIZE=0x8764, GL_BUFFER_USAGE=0x8765, GL_BUFFER_ACCESS=0x88BB,
+        // GL_BUFFER_MAPPED=0x88BC, GL_BUFFER_ACCESS_FLAGS=0x911F, GL_BUFFER_MAP_OFFSET=0x911D, GL_BUFFER_MAP_LENGTH=0x9110
+        return switch (pname) {
+            case 0x8764 -> buffer.data == null ? 0 : buffer.data.capacity();
+            case 0x8765 -> buffer.usage;
+            case 0x88BB -> 0x88BA; // GL_READ_WRITE
+            case 0x88BC -> 0;      // GL_BUFFER_MAPPED: github backend never maps
+            default -> 0;
+        };
+    }
+
+    /** glGetBufferSubData: copy out of the CPU mirror. */
+    public static void glGetBufferSubData(int target, long offset, ByteBuffer dst) {
+        if (dst == null)
+            return;
+        VkGlBuffer buffer = getBoundBuffer(target);
+        if (buffer == null || buffer.data == null)
+            return;
+        ByteBuffer src = buffer.data.duplicate();
+        int off = (int) offset;
+        if (off < 0 || off >= src.limit())
+            return;
+        src.position(off);
+        src.limit(Math.min(src.limit(), off + dst.remaining()));
+        dst.put(src);
+        dst.flip();
+    }
+
+    int usage;
 }

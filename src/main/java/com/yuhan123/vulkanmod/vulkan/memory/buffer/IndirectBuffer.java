@@ -23,8 +23,25 @@ public class IndirectBuffer extends Buffer {
         int size = byteBuffer.remaining();
 
         if (size > this.bufferSize - this.usedBytes) {
-            resizeBuffer((long) (this.bufferSize * 1.5f));
-            this.usedBytes = 0;
+            // Grow to hold what is already committed PLUS this batch, and keep
+            // usedBytes where it is.
+            //
+            // This used to resize by a fixed 1.5x and then reset usedBytes to 0.
+            // Both halves were wrong. The reset is the damaging one: every
+            // vkCmdDrawIndexedIndirect recorded earlier in the SAME frame points
+            // at an offset in this buffer, and the GPU reads that memory when it
+            // executes - not when the command was recorded. Resetting usedBytes
+            // let the next area's batch overwrite those still-pending commands,
+            // so an area was drawn with another area's indexCount/vertexOffset/
+            // baseInstance. On screen that is a chunk section drawn with foreign
+            // vertices: huge quads spanning unrelated blocks, textured with
+            // whatever atlas cells those stray vertices carried - reported as
+            // "water/lava in the wrong place" and "item textures on the ground",
+            // in whichever layers happened to be re-ordered.
+            //
+            // The 1.5x factor was also insufficient on its own: it ignores how
+            // much of the buffer is already in use.
+            resizeBuffer(Math.max(this.bufferSize * 2L, (long) this.usedBytes + size));
         }
 
         if (this.type.mappable()) {

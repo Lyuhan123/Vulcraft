@@ -1,5 +1,6 @@
 package com.yuhan123.vulkanmod.mixin;
 
+import com.yuhan123.vulkanmod.config.VulkanModConfig;
 import com.yuhan123.vulkanmod.gl.MatrixState;
 import com.yuhan123.vulkanmod.vulkan.VRenderSystem;
 import net.minecraft.client.renderer.EntityRenderer;
@@ -29,6 +30,26 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(EntityRenderer.class)
 public class EntityRendererMixin {
+
+    /**
+     * NOCLOUD=1 - skip the cloud pass entirely.
+     *
+     * <p>Debug switch for the "GUI opens corrupted after a world frame" bug. The
+     * cloud layer is the only thing in 1.12.2 that is baked into an OpenGL
+     * display list and it also sets its own projection and texture matrix, so it
+     * is the prime suspect for leaving state that later GUI draws inherit.
+     * Bisecting it out is cheaper than another capture.
+     */
+    @org.spongepowered.asm.mixin.Unique
+    private static final boolean NOCLOUD =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("NOCLOUD", false);
+
+    @Inject(method = "renderCloudsCheck", at = @At("HEAD"), cancellable = true)
+    private void vulkanmod$skipClouds(CallbackInfo ci) {
+        if (NOCLOUD) {
+            ci.cancel();
+        }
+    }
 
     /**
      * The cloud pass's own projection. {@code farPlaneDistance * 4} keeps the
@@ -105,6 +126,38 @@ public class EntityRendererMixin {
     }
 
     /**
+     * Clears the shared TEXTURE matrix before the HUD/GUI overlay is drawn.
+     *
+     * <p>Forge's cloud pass translates the TEXTURE matrix every frame to make
+     * the layer world-fixed, and it runs <em>after</em> {@code disableLightmap},
+     * so nothing clears it again before the overlay. The GUI shares the
+     * {@code position_tex}/{@code position_tex_color} pipelines, which sample
+     * with UV' = TextureMat * UV, so a leftover cloud translation shifts every
+     * GUI UV out of its sprite: panels sample the transparent border of their
+     * texture (they look see-through) and item slots sample a stretched column of
+     * the block atlas (vertical stripes). The main menu never hits this because
+     * no cloud pass precedes it, which is why the first screen opens fine and any
+     * screen opened after the world does not.
+     */
+    @Inject(method = "setupOverlayRendering", at = @At("HEAD"))
+    private void vulkanmod$resetTextureBeforeOverlay(CallbackInfo ci) {
+        MatrixState.resetTextureMatrix();
+        VRenderSystem.fogEnabled = false;
+
+        // The overlay shares position_tex / item with the world, and both
+        // fragment shaders multiply the sampled texel by the lightmap at
+        // (LightmapCoord + 8) / 256. The coordinate left behind by the last
+        // entity of the world pass is a real world coordinate - it can be dark
+        // (night, rain, a cave) - so GUI panels, slot backgrounds and the
+        // darkening backdrop all come out tinted by whatever the player was
+        // standing in. Force the full-bright corner: the overlay is unlit by
+        // definition and must not depend on the world's lighting.
+        VRenderSystem.setLightmapCoord(240.0f, 240.0f);
+
+
+    }
+
+    /**
      * The world pass is always the lit case.
      *
      * <p>Explicit, because vanilla never calls {@code enableLightmap()} before the
@@ -117,6 +170,7 @@ public class EntityRendererMixin {
         VRenderSystem.lightmapEnabled = true;
     }
 
+
     /**
      * Everything after the world pass is GUI/HUD, which vanilla draws unlit.
      *
@@ -127,5 +181,40 @@ public class EntityRendererMixin {
     @Inject(method = "renderWorldPass", at = @At("RETURN"))
     private void vulkanmod$worldPassLightsOff(CallbackInfo ci) {
         VRenderSystem.lightmapEnabled = false;
+    }
+
+    // ---- residual-time probes (PHASEPROF=1 only) ----------------------------
+
+    @org.spongepowered.asm.mixin.Unique private static long vulcraft$cloudT0;
+    @org.spongepowered.asm.mixin.Unique private static long vulcraft$rainT0;
+
+    /**
+     * The cloud pass. Forge 1.12.2 bakes the cloud mesh into an OpenGL display
+     * list, so under this renderer it is a display-list replay with its own
+     * projection and texture matrix - neither TERRAIN nor ENTITIES sees it.
+     */
+    @Inject(method = "renderCloudsCheck", at = @At("HEAD"))
+    private void vulcraft$cloudStart(CallbackInfo ci) {
+        vulcraft$cloudT0 = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.CLOUDS);
+    }
+
+    @Inject(method = "renderCloudsCheck", at = @At("RETURN"))
+    private void vulcraft$cloudEnd(CallbackInfo ci) {
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.CLOUDS, vulcraft$cloudT0);
+    }
+
+    /** Rain/snow: one tessellated quad per visible column, every frame. */
+    @Inject(method = "renderRainSnow", at = @At("HEAD"))
+    private void vulcraft$rainStart(CallbackInfo ci) {
+        vulcraft$rainT0 = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.WEATHER);
+    }
+
+    @Inject(method = "renderRainSnow", at = @At("RETURN"))
+    private void vulcraft$rainEnd(CallbackInfo ci) {
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.WEATHER, vulcraft$rainT0);
     }
 }

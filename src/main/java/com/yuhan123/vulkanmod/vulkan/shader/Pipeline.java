@@ -389,6 +389,9 @@ public abstract class Pipeline {
         this.descriptorSets[frame].bindSets(commandBuffer, uniformBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
     }
 
+    private static final java.util.concurrent.atomic.AtomicInteger DESC_DIAG_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
     static long createShaderModule(ByteBuffer spirvCode) {
 
         try (MemoryStack stack = stackPush()) {
@@ -410,7 +413,17 @@ public abstract class Pipeline {
 
     protected static class DescriptorSets {
         private final Pipeline pipeline;
-        private int poolSize = 10;
+        /**
+         * Sets allocated per pool. A Vulkan descriptor pool cannot grow, so
+         * "growing" means building a whole new pool and throwing the old sets
+         * away - which both invalidates every binding already recorded into the
+         * command buffer and costs a vkCreateDescriptorPool plus a set
+         * allocation storm. GUI frames rewrite one set per draw (hundreds of
+         * item/slot draws), so starting at 10 forced several rebuilds *per
+         * frame*. Start with real headroom; the growth path is kept only as a
+         * safety net for frames that exceed it.
+         */
+        private int poolSize = 4096;
         private long descriptorPool;
         private LongBuffer sets;
         private long currentSet;
@@ -503,8 +516,9 @@ public abstract class Pipeline {
 
             // Nothing about this bind would differ from the one already issued in
             // this command buffer: same set, same dynamic offsets, byte-identical
-            // UBO contents. Re-binding is pure overhead, and for terrain it is the
-            // single largest per-chunk CPU cost.
+            // Both descriptor dedups removed: the per-set view/sampler cache
+            // cannot distinguish recycled sets, causing stale image bindings
+            // (terrain stripes in GUI slots) after reopening screens.
             if (!descriptorChanged && !uniformsChanged && this.boundEpoch == Renderer.getBindingEpoch()) {
                 FrameProfiler.onDescriptorBindSkipped();
                 return;
@@ -687,14 +701,44 @@ public abstract class Pipeline {
                 this.createDescriptorPool(stack);
                 this.createDescriptorSets(stack);
                 this.currentIdx = 0;
+
+                // The rebuilt pool hands out a brand-new set 0 that has never
+                // been written. boundTextures still describes the set the old
+                // pool held, so needsUpdate() would answer "unchanged" and the
+                // following binds would all reuse an *empty* descriptor set:
+                // the GPU then samples whatever the previous owner left in that
+                // memory (terrain stripes in GUI slots, the block icon drawn
+                // where the crosshair should be). Invalidate the cache so the
+                // next bind rewrites the set from scratch.
+                this.invalidateBoundState();
             }
+        }
+
+        /**
+         * Forgets every cached binding so the next {@code needsUpdate} answers
+         * "changed". Used whenever the descriptor sets are recreated: the
+         * cached view/sampler/UBO ids belong to sets that no longer exist.
+         */
+        private void invalidateBoundState() {
+            for (int i = 0; i < this.boundTextures.length; ++i) {
+                this.boundTextures[i].set(0L, 0L);
+            }
+            Arrays.fill(this.boundUBs, 0L);
+            Arrays.fill(this.boundStaticIds, 0L);
         }
 
         private void updateDescriptorSet(MemoryStack stack, UniformBuffer uniformBuffer) {
 
-            //Check if update is needed
-            if (!needsUpdate(uniformBuffer))
+            // Check if update is needed. DESCDIAG: bindSets already computed
+            // descriptorChanged=true before calling us. If it flipped to false
+            // here, the set handle we bind would be stale relative to the
+            // textures the caller just published.
+            if (!needsUpdate(uniformBuffer)) {
+                if (com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("DESCDIAG", false)
+                        && DESC_DIAG_COUNT.incrementAndGet() <= 20) {
+                }
                 return;
+            }
 
             this.currentIdx++;
 

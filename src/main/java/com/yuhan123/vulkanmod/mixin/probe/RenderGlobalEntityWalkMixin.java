@@ -65,11 +65,17 @@ public class RenderGlobalEntityWalkMixin {
     @Shadow
     private int countEntitiesRendered;
 
+    /** PHASEPROF: head/RETURN pair for the entity pass. */
+    @org.spongepowered.asm.mixin.Unique
+    private long phaseEntityStart;
+
     @Inject(method = "renderEntities(Lnet/minecraft/entity/Entity;"
                      + "Lnet/minecraft/client/renderer/culling/ICamera;F)V",
             at = @At("HEAD"))
     private void vulkanmod$beginRenderEntities(Entity renderViewEntity, ICamera camera, float partialTicks,
                                                CallbackInfo ci) {
+        this.phaseEntityStart = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.ENTITIES);
         FrameProfiler.beginRenderEntities(
                 net.minecraftforge.client.MinecraftForgeClient.getRenderPass());
         FrameProfiler.onRenderEntitiesHead();
@@ -80,6 +86,8 @@ public class RenderGlobalEntityWalkMixin {
             at = @At("RETURN"))
     private void vulkanmod$endRenderEntities(Entity renderViewEntity, ICamera camera, float partialTicks,
                                              CallbackInfo ci) {
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(
+                com.yuhan123.vulkanmod.render.util.PhaseProfiler.ENTITIES, this.phaseEntityStart);
         FrameProfiler.endRenderEntities(this.countEntitiesTotal, this.countEntitiesRendered);
     }
 

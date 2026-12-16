@@ -143,6 +143,7 @@ public class MatrixState {
         float wRowW = m.m33();   // w-row w coefficient (ortho: 1, perspective: 0)
         m.m22(m.m22() * 0.5f + wRowZ * 0.5f);
         m.m32(m.m32() * 0.5f + wRowW * 0.5f);
+
     }
 
     public static void perspective(float fovyDegrees, float aspect, float zNear, float zFar) {
@@ -214,6 +215,22 @@ public class MatrixState {
     public static void getMatrix(int pname, FloatBuffer result) {
         Matrix4f m = pname == GL_PROJECTION_MATRIX ? projectionStack.peek() : modelViewStack.peek();
         m.get(result);
+    }
+
+    /**
+     * Copy of the current modelview, into a caller-owned matrix.
+     *
+     * <p>Needed by the chunk-section frustum: it has to be rebuilt from the very
+     * matrices the frame renders with, and allocating a Matrix4f per frame for
+     * it would be pointless churn.
+     */
+    public static Matrix4f copyModelView(Matrix4f dst) {
+        return dst.set(modelViewStack.peek());
+    }
+
+    /** Copy of the current projection matrix, into a caller-owned matrix. */
+    public static Matrix4f copyProjection(Matrix4f dst) {
+        return dst.set(projectionStack.peek());
     }
 
     /**
@@ -295,21 +312,7 @@ public class MatrixState {
         // push constant and is identity for every draw that does not set it.
         VRenderSystem.setTextureMatrix(textureStack.peek());
 
-        // TEMP DIAGNOSTIC (remove): report the projection the FIRST draw after
-        // the panorama's gluPerspective actually uses, so "the perspective never
-        // landed" can be separated from "the faces are not being drawn".
-        if (traceNextProjection) {
-            traceNextProjection = false;
-            Matrix4f m = projectionStack.peek();
-//            VulkanMod.LOGGER.info(
-//                    "[VKPROF] projection at first draw after panorama setup: "
-//                            + "m00={} m11={} m22={} m23={} m32={} m33={}",
-//                    m.m00(), m.m11(), m.m22(), m.m23(), m.m32(), m.m33());
-        }
     }
-
-    /** TEMP DIAGNOSTIC (remove). */
-    public static boolean traceNextProjection = false;
 
     /**
      * Marks the MVP stale. The matrices themselves are copied by
@@ -318,5 +321,35 @@ public class MatrixState {
      */
     private static void apply() {
         VRenderSystem.markMvpDirty();
+    }
+
+
+    /** GL matrix load from a FloatBuffer (column-major). */
+    public static void loadMatrix(FloatBuffer matrix) {
+        current().set(matrix);
+        apply();
+    }
+
+    /** glLoadTransposeMatrix: GL hands the transpose, flip into column-major. */
+    public static void loadTransposeMatrix(FloatBuffer matrix) {
+        vulkanmod$transpose(matrix, TRANSPOSE_SCRATCH);
+        loadMatrix(FloatBuffer.wrap(TRANSPOSE_SCRATCH));
+    }
+
+    /** glMultTransposeMatrix: transpose then multiply. */
+    public static void multTransposeMatrix(FloatBuffer matrix) {
+        vulkanmod$transpose(matrix, TRANSPOSE_SCRATCH);
+        multMatrix(FloatBuffer.wrap(TRANSPOSE_SCRATCH));
+    }
+
+    private static final float[] TRANSPOSE_SCRATCH = new float[16];
+
+    private static void vulkanmod$transpose(FloatBuffer m, float[] out) {
+        final int pos = m.position();
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                out[i * 4 + j] = m.get(pos + j * 4 + i);
+            }
+        }
     }
 }

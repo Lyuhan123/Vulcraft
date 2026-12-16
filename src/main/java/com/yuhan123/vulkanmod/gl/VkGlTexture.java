@@ -31,6 +31,15 @@ import static org.lwjgl.opengl.GL13.GL_TEXTURE0;
 import static org.lwjgl.vulkan.VK10.*;
 
 public class VkGlTexture {
+    /** TEMP DIAGNOSTIC (NOFREE=1): leak replaced images instead of freeing. */
+    /** TEMP DIAGNOSTIC (TEXUP=1): trace texture allocation/upload. */
+    private static final boolean TEXUP_DIAG =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("TEXUP", false);
+    private static int texUpLogged;
+
+    private static final boolean NO_FREE =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("NOFREE", false);
+
     private static int ID_COUNTER = 1;
     private static final Int2ReferenceOpenHashMap<VkGlTexture> map = new Int2ReferenceOpenHashMap<>();
     private static int boundTextureId = 0;
@@ -231,7 +240,17 @@ public class VkGlTexture {
             // 1.12.2 binds the lightmap at GL_TEXTURE1 (OpenGlHelper.lightmapTexUnit = 33985),
             // but the block/item/entity shaders all sample it from slot 2 (Sampler2 ->
             // imageIdx 2). Publish it there so those shaders get real lighting.
-            if (activeTexture == 1) {
+            //
+            // Only a real lightmap is published: Forge's CloudRenderer.render puts a
+            // 1x1 DynamicTexture carrying the cloud COLOUR on the lightmap unit
+            // (CloudRenderer:357-368, "apply a color multiplier through a texture
+            // upload if shaders aren't supported"). That is not a lightmap, but it
+            // was published into slot 2 anyway, and because the cloud pass runs
+            // after terrain it left the white 1x1 image there for every following
+            // frame - terrain then sampled white instead of the lightmap and the
+            // whole world lost its sky-light shading (no shadow under a leaf roof
+            // even though the vertex light was a correct sky value of 7).
+            if (activeTexture == 1 && vulkanImage.width > 1) {
                 VTextureSelector.setLightTexture(vulkanImage);
             }
 
@@ -245,8 +264,22 @@ public class VkGlTexture {
             // full bright" defect: an attacked mob's setBrightness() binds the white
             // TEXTURE_BRIGHTNESS onto unit 2, overwriting the lightmap, and
             // unsetBrightness() never restores it.
+            if (activeTexture == 8) {
+                // Slot 8 is terrain's PRIVATE atlas sampler. A mod that leaves
+                // GL_TEXTURE8 active and binds anything here overwrites it, so
+                // terrain samples that mod's texture (item sheets appearing on
+                // the ground). Count it before clobbering.
+                com.yuhan123.vulkanmod.render.chunk.build.task.ChunkDiag.SLOT8_BINDS.incrementAndGet();
+            }
             if (activeTexture != 2) {
                 VTextureSelector.bindTexture(activeTexture, vulkanImage);
+            } else {
+                // Unit 2 must never clobber slot 2 (the lightmap), but dropping
+                // the bind entirely left Sampler0 pointing at whichever texture
+                // was bound before. If a mod leaves GL_TEXTURE2 active, GUI
+                // items / the crosshair then sample the world atlas and show
+                // terrain stripes instead of icons. Publish to slot 0 instead.
+                VTextureSelector.bindTexture(0, vulkanImage);
             }
         } else {
         }
@@ -557,8 +590,12 @@ public class VkGlTexture {
 
     public static void setVulkanImage(int id, VulkanImage vulkanImage) {
         VkGlTexture texture = map.get(id);
+        if (texture == null)
+            return;
 
+        final VulkanImage oldImage = texture.vulkanImage;
         texture.vulkanImage = vulkanImage;
+        VTextureSelector.replaceImage(oldImage, vulkanImage);
     }
 
     public static VkGlTexture getBoundTexture() {
@@ -612,7 +649,17 @@ public class VkGlTexture {
     }
 
     void allocateImage(int width, int height, int vkFormat) {
-        if (this.vulkanImage != null)
+        final VulkanImage oldImage = this.vulkanImage;
+        if (TEXUP_DIAG && texUpLogged < 120) {
+            texUpLogged++;
+        }
+
+        // TEMP DIAGNOSTIC (NOFREE=1): leak the replaced image instead of freeing
+        // it. If GUI corruption disappears with the free disabled, a descriptor
+        // was still pointing at a released view and the driver recycled its
+        // memory for the world colour attachment - which is exactly what a
+        // panel streaked with scene content looks like.
+        if (this.vulkanImage != null && !NO_FREE)
             this.vulkanImage.free();
 
         if (VulkanImage.isDepthFormat(vkFormat)) {
@@ -629,6 +676,11 @@ public class VkGlTexture {
                     .addUsage(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
                     .createVulkanImage();
         }
+
+        // The previous image's view/sampler were just destroyed. Anything still
+        // holding that reference (a sampler slot picked up by the last bind, or a
+        // descriptor written from it) would sample a dead view and draw nothing.
+        VTextureSelector.replaceImage(oldImage, this.vulkanImage);
     }
 
     void updateSampler() {
@@ -657,6 +709,9 @@ public class VkGlTexture {
     }
 
     private void uploadSubImage(int level, int xOffset, int yOffset, int width, int height, int format, ByteBuffer pixels) {
+        if (TEXUP_DIAG && level == 0 && xOffset == 0 && yOffset == 0 && texUpLogged < 120) {
+            texUpLogged++;
+        }
         if (level == 0 && xOffset == 0 && yOffset == 0) {
         }
         if (level == 0 && pixels != null) {
@@ -782,4 +837,135 @@ public class VkGlTexture {
         this.vulkanImage = vulkanImage;
     }
 
+
+
+    public static void compressedTexImage2D(int target, int level, int internalFormat, int width, int height, int border, @Nullable java.nio.ByteBuffer data) {
+        if (checkParams(level, width, height))
+            return;
+
+        // Same guards as texImage2D: proxy targets never allocate, and a call
+        // with no texture bound is a GL error, not a crash.
+        if (target == GL11.GL_PROXY_TEXTURE_2D)
+            return;
+
+        if (boundTexture == null)
+            return;
+
+        if (data == null || data.remaining() <= 0)
+            return;
+
+        ByteBuffer rgba = CompressedTexture.decompress(internalFormat, width, height, data);
+
+        try {
+            texImage2D(target, level, GL11.GL_RGBA, width, height, border,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, rgba);
+        } finally {
+            org.lwjgl.system.MemoryUtil.memFree(rgba);
+        }
+    }
+
+    public static void compressedTexImage2D(int target, int level, int internalFormat, int width, int height, int border, int imageSize, long data) {
+        if (data == 0L || imageSize <= 0)
+            return;
+
+        ByteBuffer src = org.lwjgl.system.MemoryUtil.memByteBuffer(data, imageSize);
+        compressedTexImage2D(target, level, internalFormat, width, height, border, src);
+    }
+
+
+    public static void compressedTexSubImage2D(int target, int level, int xOffset, int yOffset, int width, int height, int format, @Nullable java.nio.ByteBuffer data) {
+        if (width == 0 || height == 0)
+            return;
+
+        if (boundTexture == null)
+            return;
+
+        if (data == null || data.remaining() <= 0)
+            return;
+
+        ByteBuffer rgba = CompressedTexture.decompress(format, width, height, data);
+
+        try {
+            texSubImage2D(target, level, xOffset, yOffset, width, height,
+                    GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, rgba);
+        } finally {
+            org.lwjgl.system.MemoryUtil.memFree(rgba);
+        }
+    }
+
+
+    /** glCopyImageSubData (ARB_copy_image): real texel copy via
+     *  {@link ImageUtil#copyImage}, adapted to github's {@code getTexture} /
+     *  {@code getVulkanImage} accessors. Unsupported cases are logged and
+     *  dropped rather than reaching native LWJGL (which aborts the JVM). */
+    public static void copyImageSubData(int srcName, int srcTarget, int srcLevel, int srcX, int srcY, int srcZ,
+                                        int dstName, int dstTarget, int dstLevel, int dstX, int dstY, int dstZ,
+                                        int width, int height, int depth) {
+        if (srcTarget != GL11.GL_TEXTURE_2D || dstTarget != GL11.GL_TEXTURE_2D) {
+            warnCopy("only GL_TEXTURE_2D is modelled (srcTarget={} dstTarget={})", srcTarget, dstTarget);
+            return;
+        }
+        // Array layers / 3D extents are not modelled: every VkGlTexture image
+        // is a single-layer 2D image, so a depth > 1 would be an out-of-bounds
+        // vkCmdCopyImage - the exact class of GPU fault the upload path guards.
+        if (depth != 1) {
+            warnCopy("depth={} not supported (single-layer images only)", depth);
+            return;
+        }
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+
+        VkGlTexture src = getTexture(srcName);
+        VkGlTexture dst = getTexture(dstName);
+        if (src == null || dst == null || src.getVulkanImage() == null || dst.getVulkanImage() == null) {
+            warnCopy("unknown or unallocated texture (src={} dst={})", srcName, dstName);
+            return;
+        }
+
+        VulkanImage srcImage = src.getVulkanImage();
+        VulkanImage dstImage = dst.getVulkanImage();
+        // A cross-format copy is GL_INVALID_VALUE in real GL; vkCmdCopyImage
+        // would be undefined behaviour, so drop it.
+        if (srcImage.format != dstImage.format) {
+            warnCopy("format mismatch (src={} dst={})", srcImage.format, dstImage.format);
+            return;
+        }
+        if (VulkanImage.isDepthFormat(srcImage.format)) {
+            warnCopy("depth-stencil images are not copyable on this path");
+            return;
+        }
+        if (srcLevel < 0 || srcLevel >= srcImage.mipLevels
+                || dstLevel < 0 || dstLevel >= dstImage.mipLevels) {
+            warnCopy("level out of range (srcLevel={}/{} dstLevel={}/{})",
+                     srcLevel, srcImage.mipLevels, dstLevel, dstImage.mipLevels);
+            return;
+        }
+
+        // Region bounds are per-level; mip N is (width >> N) x (height >> N).
+        int srcW = Math.max(1, srcImage.width >> srcLevel);
+        int srcH = Math.max(1, srcImage.height >> srcLevel);
+        int dstW = Math.max(1, dstImage.width >> dstLevel);
+        int dstH = Math.max(1, dstImage.height >> dstLevel);
+        if (srcX < 0 || srcY < 0 || srcX + width > srcW || srcY + height > srcH
+                || dstX < 0 || dstY < 0 || dstX + width > dstW || dstY + height > dstH) {
+            warnCopy("copy region out of bounds ({}x{}+({},{}) -> {}x{}+({},{}), levels {}x{} / {}x{})",
+                     width, height, srcX, srcY, width, height, dstX, dstY, srcW, srcH, dstW, dstH);
+            return;
+        }
+
+        ImageUtil.copyImage(srcImage, srcLevel, srcX, srcY, dstImage, dstLevel, dstX, dstY, width, height);
+    }
+
+    private static void warnCopy(String msg, Object... args) {
+        // VulkanMod.LOGGER, not VKProf.warn: a dropped copy is a visible
+        // degradation and VKProf is silenced unless profiling is on (the same
+        // lesson as VKProf.error's comment). Throttled anyway - a mod that
+        // copies every frame must not flood the log.
+        if (COPY_WARN_LOGGED.incrementAndGet() <= 3) {
+            VulkanMod.LOGGER.warn("[VKPROF] dropped glCopyImageSubData: " + msg, args);
+        }
+    }
+
+    private static final AtomicInteger COPY_WARN_LOGGED = new AtomicInteger();
 }

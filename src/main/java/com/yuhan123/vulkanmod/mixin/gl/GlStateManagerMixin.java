@@ -74,9 +74,6 @@ public class GlStateManagerMixin {
          com.yuhan123.vulkanmod.vulkan.framebuffer.RenderPass rp = r.getBoundRenderPass();
          if (rp != null) { dl = rp.getDepthLoadOp(); ds = rp.getDepthStoreOp(); }
       } catch (Throwable ignored) {}
-      VulkanMod.LOGGER.info("[VKXRAY-DRAW] layer={} depthTest={} depthMask={} alphaTest={} depthFunc=0x{} colorMask=0x{} boundDepthLoad={} boundDepthStore={}",
-            layer, VRenderSystem.depthTest, VRenderSystem.depthMask, VRenderSystem.alphaTest,
-            Integer.toHexString(VRenderSystem.depthFun), Integer.toHexString(VRenderSystem.colorMask), dl, ds);
    }
 
    private static int ptrStride = 0;
@@ -689,6 +686,15 @@ public class GlStateManagerMixin {
       // paid for two ArrayLists, up to five VertexFormatElements, an O(n^2)
       // sort and a VertexFormat, then discarded all of it here.
       if (ptrNormalOffset >= 0 && ptrUv0Offset >= 0 && ptrColorOffset >= 0) {
+         // Same element set, different byte order. GUI items use ITEM
+         // (Position@0, Color@12, UV@16, Normal@24), chunk sections use
+         // POSITION_TEX_COLOR_NORMAL (Position@0, UV@12, Color@20, Normal@24).
+         // Treating both as the latter made every GUI item sample the atlas
+         // with the colour bytes and read its colour from UV bytes - slot
+         // icons turned into vertical terrain stripes.
+         if (ptrColorOffset < ptrUv0Offset) {
+            return DefaultVertexFormats.ITEM;
+         }
          return DefaultVertexFormats.POSITION_TEX_COLOR_NORMAL;
       }
 

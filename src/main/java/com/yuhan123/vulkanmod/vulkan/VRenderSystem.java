@@ -311,8 +311,6 @@ public abstract class VRenderSystem {
         // go straight to the mod logger or it prints nothing.
         if (lmLogs < 48) {
             ++lmLogs;
-            com.yuhan123.vulkanmod.VulkanMod.LOGGER.info(
-                    String.format("[VKPROF] SETLM #%d (%.1f,%.1f)", lmLogs, u, v));
         }
     }
 
@@ -631,8 +629,21 @@ public abstract class VRenderSystem {
         return TEXTURE_FB;
     }
 
+    /**
+     * The current MVP as a Java FloatBuffer.
+     *
+     * <p>This used to return {@link #MVP_FB} after a bare {@code clear()} - i.e.
+     * whatever the buffer happened to contain last, never the matrix the GPU is
+     * actually given. Callers that replay geometry straight into the command
+     * buffer ({@code DisplayListManager.replayDraw}, which is how 1.12.2 draws the
+     * cloud layer) therefore pushed a stale transform and the cloud mesh smeared
+     * across the sky as vertical streaks. Copy from the real {@link #MVP} buffer
+     * so the value matches what {@code calculateMVP()} produced.
+     */
     public static FloatBuffer mvpFloatBuffer() {
         MVP_FB.clear();
+        org.lwjgl.system.MemoryUtil.memCopy(MVP.ptr, org.lwjgl.system.MemoryUtil.memAddress(MVP_FB),
+                Math.min(MVP_FB.capacity() * 4, 64));
         return MVP_FB;
     }
 

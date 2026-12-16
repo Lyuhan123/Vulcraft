@@ -238,7 +238,10 @@ public class GL11Mixin {
     @Overwrite(remap = false)
     public static void glEnable(@NativeType("GLenum") int target) {
         if (target == GL_SCISSOR_TEST) {
-            // The Vulkan scissor test is always active; the box set by glScissor applies
+            // Vulkan's scissor is always "on" as a fixed-function stage, so the GL
+            // enable bit has to be modelled explicitly: only while it is set may a
+            // glScissor() rectangle actually clip draws (see Renderer.setScissor).
+            Renderer.scissorTestEnabled = true;
         }
     }
 
@@ -249,6 +252,7 @@ public class GL11Mixin {
     @Overwrite(remap = false)
     public static void glDisable(@NativeType("GLenum") int target) {
         if (target == GL_SCISSOR_TEST) {
+            Renderer.scissorTestEnabled = false;
             Renderer.resetScissor();
         }
     }

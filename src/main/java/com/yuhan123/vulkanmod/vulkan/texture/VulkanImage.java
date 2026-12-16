@@ -286,11 +286,23 @@ public class VulkanImage {
         if (this.currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             return;
 
-        // An open upload batch will transition this image outside the render
-        // pass. Transitioning here too would emit a barrier inside an active
-        // subpass, which is illegal without a self-dependency.
-        if (ImageUploadHelper.INSTANCE.isPendingReadOnly(this))
-            return;
+        // A texture that was just (re)uploaded sits in TRANSFER_DST until the
+        // upload batch is submitted, and the batch is submitted at the end of the
+        // frame - i.e. *after* the draws that sample the new texture. Sampling an
+        // image whose layout is TRANSFER_DST is undefined, which is what made GUI
+        // panels see-through: the container background is uploaded on first use and
+        // sampled in the same frame, so the shader read garbage and the world behind
+        // blended through while everything drawn from an older texture looked fine.
+        //
+        // Submitting the batch here is safe and correctly ordered: it is a separate
+        // command buffer submitted to the same queue before the frame's main one, so
+        // the copy and its transition to SHADER_READ_ONLY complete first.
+        if (ImageUploadHelper.INSTANCE.isPendingReadOnly(this)) {
+            ImageUploadHelper.INSTANCE.submitCommands();
+
+            if (this.currentLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                return;
+        }
 
         try (MemoryStack stack = MemoryStack.stackPush()) {
             readOnlyLayout(stack, Renderer.getCommandBuffer());

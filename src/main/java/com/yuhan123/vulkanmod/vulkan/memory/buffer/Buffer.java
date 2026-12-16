@@ -32,9 +32,40 @@ public class Buffer {
         }
     }
 
+    /**
+     * Replaces the backing store with a larger one, KEEPING the bytes already
+     * written this frame.
+     *
+     * <p>The old implementation just retired the current buffer and allocated a
+     * fresh one. {@code usedBytes} was left untouched, so the next append landed
+     * at the same offset in brand-new, uninitialised memory while everything
+     * below that offset - every vertex this frame had written so far - was gone.
+     * The per-frame GUI/entity/cloud vertex buffer is exactly the kind of buffer
+     * that grows mid-frame (a world frame plus a couple of hundred GUI quads can
+     * cross the 4 MB start size), so the visible symptom was GUI panels and the
+     * cloud layer drawing as vertical stripes a few seconds after entering a
+     * world, while terrain - which lives in DrawBuffers, not here - stayed fine.
+     */
+    /** TEMP DIAGNOSTIC (NOBUFREE=1): leak the replaced buffer instead of retiring it. */
+    private static final boolean NO_BUF_FREE =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("NOBUFREE", false);
+
     public void resizeBuffer(long newSize) {
-        MemoryManager.getInstance().addToFreeable(this);
+        final int keep = (int) Math.min(this.usedBytes, newSize);
+        final long oldPtr = this.dataPtr;
+
+        // Retire the OLD buffer while `this` still describes it: addToFreeable
+        // snapshots id/allocation now, and the actual vkDestroyBuffer is deferred
+        // to a frame boundary, so oldPtr stays mapped long enough to copy from.
+        if (!NO_BUF_FREE) {
+            MemoryManager.getInstance().addToFreeable(this);
+        }
+
         this.createBuffer(newSize);
+
+        if (keep > 0 && oldPtr != 0 && this.dataPtr != 0) {
+            org.lwjgl.system.MemoryUtil.memCopy(oldPtr, this.dataPtr, keep);
+        }
     }
 
     public void copyBuffer(ByteBuffer byteBuffer, int size) {

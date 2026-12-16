@@ -10,6 +10,7 @@ import org.lwjgl.opengl.GL30;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 
 import static org.lwjgl.vulkan.VK10.*;
 
@@ -241,5 +242,16 @@ public class VkGlRenderbuffer {
 
     public void setVulkanImage(VulkanImage vulkanImage) {
         this.vulkanImage = vulkanImage;
+    }
+
+
+    public static void deleteRenderbuffers(IntBuffer ids) {
+        if (ids == null) {
+            return;
+        }
+
+        for (int i = ids.position(); i < ids.limit(); i++) {
+            deleteRenderbuffer(ids.get(i));
+        }
     }
 }

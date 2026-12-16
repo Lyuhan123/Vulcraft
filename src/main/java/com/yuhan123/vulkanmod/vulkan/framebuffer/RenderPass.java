@@ -1,5 +1,6 @@
 package com.yuhan123.vulkanmod.vulkan.framebuffer;
 
+import com.yuhan123.vulkanmod.config.VulkanModConfig;
 import com.yuhan123.vulkanmod.render.util.FrameProfiler;
 import com.yuhan123.vulkanmod.vulkan.Renderer;
 import com.yuhan123.vulkanmod.vulkan.VRenderSystem;
@@ -20,6 +21,18 @@ public class RenderPass {
     final int attachmentCount;
     AttachmentInfo colorAttachmentInfo;
     AttachmentInfo depthAttachmentInfo;
+
+    private static Boolean selfDependencyEnabled;
+
+    /** Lazy so a static initializer cannot freeze this before config is read. */
+    private static boolean selfDependency() {
+        Boolean enabled = selfDependencyEnabled;
+        if (enabled == null) {
+            enabled = VulkanModConfig.getBool("SELFDEP", true);
+            selfDependencyEnabled = enabled;
+        }
+        return enabled;
+    }
 
     public RenderPass(Framebuffer framebuffer, AttachmentInfo colorAttachmentInfo, AttachmentInfo depthAttachmentInfo) {
         this.framebuffer = framebuffer;
@@ -98,9 +111,20 @@ public class RenderPass {
                     .pSubpasses(subpass);
 
             //Layout transition subpass depency
+            // Plus a subpass self-dependency. Every texture a draw binds still
+            // has to be moved to SHADER_READ_ONLY the first time it is used, and
+            // that transition is issued with vkCmdPipelineBarrier from inside the
+            // running (single) subpass. Without a dependency whose src and dst
+            // subpass are both 0, the spec forbids that barrier and the driver
+            // simply ignores it (validation: "Barriers cannot be set during
+            // subpass 0 ... with no self-dependency specified"), so the image
+            // keeps its old layout while the descriptor claims
+            // SHADER_READ_ONLY - and the sampled result is undefined. That is
+            // what turns an inventory panel into a stretched column of the block
+            // atlas.
             switch (colorAttachmentInfo.finalLayout) {
                 case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR -> {
-                    VkSubpassDependency.Buffer subpassDependencies = VkSubpassDependency.calloc(1, stack);
+                    VkSubpassDependency.Buffer subpassDependencies = VkSubpassDependency.calloc(selfDependency() ? 2 : 1, stack);
                     subpassDependencies.get(0)
                             .srcSubpass(VK_SUBPASS_EXTERNAL)
                             .dstSubpass(0)
@@ -109,10 +133,21 @@ public class RenderPass {
                             .srcAccessMask(0)
                             .dstAccessMask(0);
 
+                    if (selfDependency()) {
+                        subpassDependencies.get(1)
+                                .srcSubpass(0)
+                                .dstSubpass(0)
+                                .srcStageMask(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+                                .dstStageMask(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+                                .srcAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                                .dependencyFlags(VK_DEPENDENCY_BY_REGION_BIT);
+                    }
+
                     renderPassInfo.pDependencies(subpassDependencies);
                 }
                 case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL -> {
-                    VkSubpassDependency.Buffer subpassDependencies = VkSubpassDependency.calloc(1, stack);
+                    VkSubpassDependency.Buffer subpassDependencies = VkSubpassDependency.calloc(selfDependency() ? 2 : 1, stack);
                     subpassDependencies.get(0)
                             .srcSubpass(0)
                             .dstSubpass(VK_SUBPASS_EXTERNAL)
@@ -120,6 +155,17 @@ public class RenderPass {
                             .dstStageMask(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
                             .srcAccessMask(VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
                             .dstAccessMask(VK_ACCESS_SHADER_READ_BIT);
+
+                    if (selfDependency()) {
+                        subpassDependencies.get(1)
+                                .srcSubpass(0)
+                                .dstSubpass(0)
+                                .srcStageMask(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+                                .dstStageMask(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT)
+                                .srcAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                                .dstAccessMask(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
+                                .dependencyFlags(VK_DEPENDENCY_BY_REGION_BIT);
+                    }
 
                     renderPassInfo.pDependencies(subpassDependencies);
                 }

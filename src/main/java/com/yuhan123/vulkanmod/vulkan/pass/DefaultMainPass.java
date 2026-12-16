@@ -31,7 +31,7 @@ public class DefaultMainPass implements MainPass {
     private VkGlTexture[] colorAttachmentTextures;
 
     DefaultMainPass() {
-//        this.mainTarget = Minecraft.getInstance().getMainRenderTarget();
+//        this.mainTarget = Minecraft.getMinecraft().getMainRenderTarget();
         this.mainFramebuffer = Renderer.getInstance().getSwapChain();
 
         createRenderPasses();

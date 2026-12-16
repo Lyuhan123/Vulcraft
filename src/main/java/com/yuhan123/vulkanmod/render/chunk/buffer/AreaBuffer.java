@@ -17,6 +17,16 @@ public class AreaBuffer {
 
     private static final MemoryType MEMORY_TYPE = MemoryTypes.GPU_MEM;
 
+    /** Counts vertex/index ranges handed out twice (see the upload() check). */
+    private static final java.util.concurrent.atomic.AtomicInteger REALLOC_DIAG_COUNT =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static final boolean REALLOC_DIAG =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("REALLOCDIAG", false);
+
+    private static final java.util.concurrent.atomic.AtomicInteger OVERLAP_DIAG =
+            new java.util.concurrent.atomic.AtomicInteger();
+
     private final int usage;
     private final int elementSize;
 
@@ -27,6 +37,11 @@ public class AreaBuffer {
     private Buffer buffer;
 
     int size, used = 0;
+
+    /** The underlying GPU buffer, for range validation. */
+    public Buffer getBuffer() {
+        return this.buffer;
+    }
     int segments = 0;
 
     public AreaBuffer(Usage usage, int elementCount, int elementSize) {
@@ -104,7 +119,16 @@ public class AreaBuffer {
         UploadManager.INSTANCE.recordUpload(dst, segment.offset + offset, size, byteBuffer);
     }
 
+    public int ownerOf(int elementOffset) {
+        Segment segment = this.usedSegments.get(elementOffset * this.elementSize);
+        return segment == null ? -1 : segment.owner;
+    }
+
     public Segment upload(ByteBuffer byteBuffer, int oldOffset, long paramsPtr) {
+        return this.upload(byteBuffer, oldOffset, paramsPtr, -1);
+    }
+
+    public Segment upload(ByteBuffer byteBuffer, int oldOffset, long paramsPtr, int owner) {
         freeSegment(oldOffset);
 
         int size = byteBuffer.remaining();
@@ -129,9 +153,17 @@ public class AreaBuffer {
         }
 
         segment.free = false;
-        this.usedSegments.put(segment.offset, segment);
+        final Segment displaced = this.usedSegments.put(segment.offset, segment);
+        if (displaced != null && displaced != segment && OVERLAP_DIAG.incrementAndGet() <= 12) {
+            // The same byte range was handed out twice. The second upload
+            // overwrites the first section's vertices, so that section is drawn
+            // with another section's positions AND another section's atlas UVs.
+            // This is the shape of the reported artefact: quads at a fixed wrong
+            // place, carrying textures that belong to other blocks.
+        }
 
         segment.paramsPtr = paramsPtr;
+        segment.owner = owner;
 
         Buffer dst = this.buffer;
         UploadManager.INSTANCE.recordUpload(dst, segment.offset, size, byteBuffer);
@@ -174,6 +206,18 @@ public class AreaBuffer {
             throw new RuntimeException(String.format("Size increment %d < %d (Upload size)", increment, uploadSize));
 
         int newSize = oldSize + increment;
+
+        // REALLOCDIAG: the growth path copies the whole buffer to a new one with
+        // a GPU transfer that is recorded now and submitted at the end of the
+        // frame, then swaps `this.buffer` and retires the old one. Every section
+        // uploaded before this point keeps its offset into the new buffer, so if
+        // that copy is lost, late or reads from a retired source, all of those
+        // sections turn into garbage at once - vertices from uninitialised
+        // memory, which render as huge stretched triangles whose UVs span the
+        // whole atlas. "Nearby chunks look fine right after loading" is the
+        // signature: those were uploaded before the first growth.
+        if (REALLOC_DIAG && REALLOC_DIAG_COUNT.incrementAndGet() <= 20) {
+        }
 
         this.size = newSize;
         Buffer dst = this.allocateBuffer();
@@ -327,6 +371,8 @@ public class AreaBuffer {
     public static class Segment {
         int offset, size;
         boolean free = true;
+        /** Who this range belongs to, for OWNERDIAG. -1 = unknown. */
+        int owner = -1;
         long paramsPtr;
 
         Segment next, prev;

@@ -17,7 +17,7 @@ import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.client.renderer.vertex.VertexFormatElement;
 import net.minecraft.entity.Entity;
 import net.minecraft.tileentity.TileEntity;
-import net.minecraft.util.BlockRenderLayer;
+import com.yuhan123.vulkanmod.render.vertex.TerrainRenderType;
 import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.chunk.Chunk;
@@ -53,8 +53,15 @@ public final class FrameProfiler {
      * <p>Turning the profiler off therefore means editing this line and
      * recompiling, which is what the field always documented anyway - there is no
      * runtime toggle anywhere in the mod.
+     *
+     * <p>2026-12-02: switched to {@code false} for the release/benchmark build.
+     * With {@code true} the ~11 000 counter increments a frame are real work in
+     * the draw path (ShaderInstance 52 call sites, Renderer 46, Drawer 25), which
+     * is instrumentation cost, not render cost. Everything that is required for
+     * correctness lives OUTSIDE the guards (the entity pass-1 record, FLMASK,
+     * TILE_TRACK), so switching this off only removes measurements.
      */
-    public static final boolean ENABLED = true;
+    public static final boolean ENABLED = false;
 
     /**
      * Per-draw timing (shader apply / draw record) is sampled with
@@ -297,6 +304,8 @@ public final class FrameProfiler {
      * of thousands per frame, so the clock reads cost nothing measurable.
      */
     private static long texUploads;
+    /** vkCmdCopyBufferToImage calls recorded per frame (driver-visible copies). */
+    private static long texCopyCmds;
     private static long texUploadBytes;
     private static long texUploadNanos;
     private static long texSwizzleNanos;
@@ -904,6 +913,15 @@ public final class FrameProfiler {
     /** {@code BufferBuilder.endVertex} calls, i.e. vertices submitted per frame. */
     private static long vertices;
 
+    // ENTDUMP=1 (temporary) admission counters for the entity loop.
+    private static final boolean ENT_DUMP_DIAG =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("ENTDUMP", false);
+    private static long entDbgFrames;
+    private static long entDbgLoopOpens;
+    private static long entDbgListCalls;
+    private static long entDbgIsEmptyCalls;
+    private static long entDbgIsEmptyTrue;
+
     private FrameProfiler() {
     }
 
@@ -959,6 +977,20 @@ public final class FrameProfiler {
     }
 
     public static void endRenderEntities(int total, int rendered) {
+        // ENTDUMP=1 (temporary): the entity loop's own admission counters. The
+        // frame report can say `rendered=0` but not which of the three gates
+        // produced it: no render-info iteration, an empty entity section, or a
+        // section whose entities were all rejected. These four numbers are those
+        // three gates in order.
+        if (ENT_DUMP_DIAG) {
+            entDbgFrames++;
+            if (entDbgFrames % 120 == 0) {
+            }
+            entDbgLoopOpens = 0;
+            entDbgListCalls = 0;
+            entDbgIsEmptyCalls = 0;
+            entDbgIsEmptyTrue = 0;
+        }
         // Pass 20: close the tile-loop A/B block at the end of the method that owns
         // the loop (pass 13's rule). The next hook after the loop is this RETURN;
         // what sits between them is the `setTileEntities` iteration and the
@@ -1058,7 +1090,7 @@ public final class FrameProfiler {
     // build adds three virtual calls and no cache miss - and read by the other
     // three scans and both block-entity loops out of two contiguous arrays.
     //
-    //   `flMask[i]`   4 bits: layer L present. Bit = BlockRenderLayer.ordinal()
+    //   `flMask[i]`   4 bits: layer L present. Bit = TerrainRenderType.ordinal()
     //   `flTiles[i]`  1 bit:  the CompiledChunk has at least one tile entity
     //
     // Correctness rests on the same invariant ENTPASS1/ENTPASS2 rest on: within
@@ -2165,6 +2197,9 @@ public final class FrameProfiler {
             return list.iterator();
         }
         entLoopOpen = true;
+        if (ENT_DUMP_DIAG) {
+            entDbgLoopOpens++;
+        }
         if (entP1Pass != 0) {
             entP1Opens++;
             entP1LoopStart = System.nanoTime();
@@ -2531,6 +2566,9 @@ public final class FrameProfiler {
      * hot empty array.
      */
     public static ClassInheritanceMultiMap<Entity>[] entEntityLists(Chunk chunk) {
+        if (ENT_DUMP_DIAG) {
+            entDbgListCalls++;
+        }
         onEntIteration();
         entP1EmptyCalls++;
         if (ENT_PASS1 && entP1Skip) {
@@ -2547,10 +2585,20 @@ public final class FrameProfiler {
      * makes it the record point for "did this iteration have anything to draw".
      */
     public static boolean entListIsEmpty(ClassInheritanceMultiMap<Entity> self) {
+        if (ENT_DUMP_DIAG) {
+            entDbgIsEmptyCalls++;
+        }
         if (!ENT_TRACK) {
-            return self.isEmpty();
+            final boolean e0 = self.isEmpty();
+            if (ENT_DUMP_DIAG && e0) {
+                entDbgIsEmptyTrue++;
+            }
+            return e0;
         }
         final boolean empty = self.isEmpty();
+        if (ENT_DUMP_DIAG && empty) {
+            entDbgIsEmptyTrue++;
+        }
         final int i = entP1Cur;
         if (entP1Pass == 0) {
             if (i >= 0) {
@@ -2899,9 +2947,6 @@ public final class FrameProfiler {
             for (int i = 0; i < st.length && i < 10; i++) {
                 sb.append("\n    at ").append(st[i]);
             }
-            VulkanMod.LOGGER.info(
-                    "[VKENT] renderEntities entry #{} in worldPassCalls={} (dump {}/4){}",
-                    entHeadInPass, worldPassCalls, entTraceDumps, sb);
         }
     }
 
@@ -3356,6 +3401,12 @@ public final class FrameProfiler {
         return ENABLED ? System.nanoTime() : 0L;
     }
 
+    public static void onCopyCmd() {
+        if (!ENABLED)
+            return;
+        texCopyCmds++;
+    }
+
     public static void onTextureUpload(int bytes) {
         if (!ENABLED)
             return;
@@ -3607,10 +3658,6 @@ public final class FrameProfiler {
     private static void reportSectionXf() {
         if (!XFPROBE || xfN == 0)
             return;
-        VulkanMod.LOGGER.info(
-                "[VKXF] n={} x={}..{} y={}..{} z={}..{} s={}..{} badScale={} frac={} big={}",
-                xfN, xfMinX, xfMaxX, xfMinY, xfMaxY, xfMinZ, xfMaxZ,
-                xfMinS, xfMaxS, xfBadScale, xfFrac, xfBig);
         xfN = 0;
         xfMinX = xfMinY = xfMinZ = Float.MAX_VALUE;
         xfMaxX = xfMaxY = xfMaxZ = -Float.MAX_VALUE;
@@ -3897,15 +3944,6 @@ public final class FrameProfiler {
         lastDrawStateLog = now;
 
         final float[] c = com.yuhan123.vulkanmod.vulkan.VRenderSystem.getColor();
-        VulkanMod.LOGGER.info(
-                "[VKDRAW] {} color=({} {} {} {}) aTest={} blend={} cMask=0x{} cull={} dMask={} dTest={}",
-                tag, c[0], c[1], c[2], c[3],
-                com.yuhan123.vulkanmod.vulkan.VRenderSystem.alphaTest,
-                com.yuhan123.vulkanmod.vulkan.shader.PipelineState.blendInfo.enabled,
-                Integer.toHexString(com.yuhan123.vulkanmod.vulkan.VRenderSystem.getColorMask()),
-                com.yuhan123.vulkanmod.vulkan.VRenderSystem.cull,
-                com.yuhan123.vulkanmod.vulkan.VRenderSystem.depthMask,
-                com.yuhan123.vulkanmod.vulkan.VRenderSystem.depthTest);
     }
 
     public static void onUniformBytes(int bytes) {
@@ -4074,7 +4112,7 @@ public final class FrameProfiler {
         // Texture uploads, on their own line for the same reason: the main
         // report is parsed positionally by the A/B harnesses.
         VKProf.info("[VKPROF] texUp n={} kB={} ms={} swzN={} swzKB={} swzMs={} maxUs={} stgMs={} barMs={} cpMs={} "
-                        + "cpSetupMs={} cpCmdMs={}",
+                        + "cpSetupMs={} cpCmdMs={} cpN={}",
                 format(texUploads / (double) frames, 1),
                 format(texUploadBytes / 1024.0 / frames, 1),
                 format(texUploadNanos / 1e6 / frames, 3),
@@ -4086,7 +4124,8 @@ public final class FrameProfiler {
                 format(texStageNanos[TEX_BARRIER] / 1e6 / frames, 3),
                 format(texStageNanos[TEX_COPY] / 1e6 / frames, 3),
                 format(texStageNanos[TEX_CP_SETUP] / 1e6 / frames, 3),
-                format(texStageNanos[TEX_CP_CMD] / 1e6 / frames, 3));
+                format(texStageNanos[TEX_CP_CMD] / 1e6 / frames, 3),
+                format(texCopyCmds / (double) frames, 1));
 
         // Rejection split for the apply-reuse guard, plus the count of reuses the
         // generalised gate unlocked.
@@ -4715,6 +4754,7 @@ public final class FrameProfiler {
         chunkXfMismatch = 0;
         chunkXfMaxDiff = 0;
         texUploads = 0;
+        texCopyCmds = 0;
         texUploadBytes = 0;
         texUploadNanos = 0;
         texSwizzleNanos = 0;

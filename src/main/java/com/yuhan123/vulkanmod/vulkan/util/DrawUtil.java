@@ -119,7 +119,7 @@ public class DrawUtil {
 //        RenderSystem.applyModelViewMatrix();
 //        posestack.popMatrix();
 //
-////        ShaderInstance shaderInstance = Minecraft.getInstance().gameRenderer.blitShader;
+////        ShaderInstance shaderInstance = Minecraft.getMinecraft().gameRenderer.blitShader;
 ////        RenderSystem.setShader(() -> shaderInstance);
 //
 //        Tessellator tessellator = Tessellator.getInstance();

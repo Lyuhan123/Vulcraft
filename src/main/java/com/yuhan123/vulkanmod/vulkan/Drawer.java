@@ -47,17 +47,37 @@ public class Drawer {
 
     private int currentFrame;
 
+    /** TEMP DIAGNOSTIC (READBACK=1). */
+    private static final boolean READBACK =
+            com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("READBACK", false);
+    private static int readbackCount;
+
     // Last vertex/index buffer binding actually issued, with the binding epoch it
     // was issued in. Buffer bindings are command-buffer state, so an entry is
     // only trusted while the epoch still matches (see Renderer.getBindingEpoch).
     private int boundVertexEpoch = -1;
     private long boundVertexBufferId = 0;
     private long boundVertexBufferOffset = -1;
+    /** Identity of the bound Buffer object, not just its handle (see below). */
+    private Object boundVertexBufferObject;
 
     private int boundIndexEpoch = -1;
     private long boundIndexBufferId = 0;
     private long boundIndexBufferOffset = -1;
     private int boundIndexBufferType = -1;
+    /**
+     * Identity of the bound index Buffer object.
+     *
+     * <p>The dedup used to compare only the Vulkan handle. A handle is not a
+     * stable identity: {@code AutoIndexBuffer.checkCapacity} frees its index
+     * buffer and immediately creates a replacement, and the driver is free to
+     * hand back the same handle value. A draw that then matched id + offset + type
+     * would skip the rebind and rasterise with whatever indices the *old, freed*
+     * buffer happened to hold - quads came out as single triangles or thin
+     * fragments, with perfectly correct vertex data. Comparing the object as well
+     * makes a recycled handle impossible to mistake for the previous binding.
+     */
+    private Object boundIndexBufferObject;
 
     public Drawer() {
         // Index buffers
@@ -123,6 +143,28 @@ public class Drawer {
         int size = vertexFormat.getSize() * vertexCount;
         vertexBuffer.copyBuffer(vertexData, size);
 
+        // TEMP DIAGNOSTIC (READBACK=1): compare the bytes just written into the
+        // mapped vertex buffer against the source ByteBuffer. A mismatch means the
+        // upload path is corrupting/targeting the wrong memory, which would show up
+        // as fragmented GUI geometry long before any shader runs.
+        if (READBACK && vertexFormat.getSize() == 20 && vertexCount >= 4) {
+            final long off = vertexBuffer.getOffset();
+            final long base = vertexBuffer.getDataPtr() + off;
+            final int n = Math.min(4, vertexCount);
+            final StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < n; i++) {
+                final int o = i * 20;
+                sb.append(String.format(java.util.Locale.ROOT, " src(%.1f,%.1f)",
+                        vertexData.getFloat(o), vertexData.getFloat(o + 4)));
+                sb.append(String.format(java.util.Locale.ROOT, " gpu(%.1f,%.1f)",
+                        org.lwjgl.system.MemoryUtil.memGetFloat(base + o),
+                        org.lwjgl.system.MemoryUtil.memGetFloat(base + o + 4)));
+            }
+            if (readbackCount < 6) {
+                readbackCount++;
+            }
+        }
+
         if (indexData != null) {
             IndexBuffer indexBuffer = this.indexBuffers[this.currentFrame];
             indexBuffer.copyBuffer(indexData, indexData.remaining());
@@ -139,6 +181,20 @@ public class Drawer {
                 // checkCapacity works in VERTEX counts, not index counts.
                 autoIndexBuffer.checkCapacity(vertexCount);
 
+                if (READBACK && readbackCount < 12) {
+                    readbackCount++;
+                    final com.yuhan123.vulkanmod.vulkan.memory.buffer.IndexBuffer ib =
+                            autoIndexBuffer.getIndexBuffer();
+                    final boolean u32 = ib.indexType
+                            == com.yuhan123.vulkanmod.vulkan.memory.buffer.IndexBuffer.IndexType.UINT32;
+                    final StringBuilder sb2 = new StringBuilder();
+                    for (int i = 0; i < 6; i++) {
+                        sb2.append(u32
+                                ? org.lwjgl.system.MemoryUtil.memGetInt(ib.getDataPtr() + i * 4L)
+                                : org.lwjgl.system.MemoryUtil.memGetShort(ib.getDataPtr() + i * 2L))
+                            .append(' ');
+                    }
+                }
                 drawIndexed(vertexBuffer, autoIndexBuffer.getIndexBuffer(), indexCount);
             }
             else {
@@ -176,7 +232,9 @@ public class Drawer {
 
         long __c = FrameProfiler.start();
         Renderer.getInstance().writeGpuDrawTimestamp(commandBuffer);
+        final long __phaseDraw1 = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS);
         vkCmdDrawIndexed(commandBuffer, indexCount, 1, 0, 0, 0);
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS, __phaseDraw1);
         FrameProfiler.addCmd(FrameProfiler.CMD_DRAW_INDEXED, __c);
         FrameProfiler.onDraw();
         FrameProfiler.addDrawRecord(__t);
@@ -196,7 +254,9 @@ public class Drawer {
 
         long __c = FrameProfiler.start();
         Renderer.getInstance().writeGpuDrawTimestamp(commandBuffer);
+        final long __phaseDraw2 = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS);
         vkCmdDraw(commandBuffer, vertexCount, 1, 0, 0);
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS, __phaseDraw2);
         FrameProfiler.addCmd(FrameProfiler.CMD_DRAW, __c);
         FrameProfiler.onDraw();
         FrameProfiler.addDrawRecord(__t);
@@ -212,12 +272,16 @@ public class Drawer {
         final long id = vertexBuffer.getId();
 
         if (boundVertexEpoch == Renderer.getBindingEpoch()
+                && boundVertexBufferObject == vertexBuffer
                 && boundVertexBufferId == id && boundVertexBufferOffset == vertexOffset) {
             FrameProfiler.onVertexBindSkipped();
             return;
         }
 
-        final long __vb = System.nanoTime();
+        // FrameProfiler.start() already folds to 0L when the profiler is off; this
+        // one was a raw nanoTime on EVERY vertex-bind, i.e. a clock read per draw
+        // for a number nothing read. Gate it on the same compile-time switch.
+        final long __vb = FrameProfiler.ENABLED ? System.nanoTime() : 0L;
         VUtil.UNSAFE.putLong(pBuffers, id);
         VUtil.UNSAFE.putLong(pOffsets, vertexOffset);
         long __c = FrameProfiler.start();
@@ -226,6 +290,7 @@ public class Drawer {
         FrameProfiler.addVertexBind(__vb);
 
         boundVertexEpoch = Renderer.getBindingEpoch();
+        boundVertexBufferObject = vertexBuffer;
         boundVertexBufferId = id;
         boundVertexBufferOffset = vertexOffset;
     }
@@ -288,7 +353,9 @@ public class Drawer {
 
         long __c = FrameProfiler.start();
         Renderer.getInstance().writeGpuDrawTimestamp(commandBuffer);
+        final long __phaseDraw3 = com.yuhan123.vulkanmod.render.util.PhaseProfiler.start(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS);
         vkCmdDrawIndexed(commandBuffer, indexCount, 1, 0, firstVertex, firstInstance);
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.stop(com.yuhan123.vulkanmod.render.util.PhaseProfiler.DRAWS, __phaseDraw3);
         FrameProfiler.addCmd(FrameProfiler.CMD_DRAW_INDEXED, __c);
         FrameProfiler.onDraw();
         FrameProfiler.addDrawRecord(__t);
@@ -307,6 +374,7 @@ public class Drawer {
         final long offset = indexBuffer.getOffset();
 
         if (boundIndexEpoch == Renderer.getBindingEpoch()
+                && boundIndexBufferObject == indexBuffer
                 && boundIndexBufferId == id && boundIndexBufferOffset == offset
                 && boundIndexBufferType == indexType) {
             FrameProfiler.onIndexBindSkipped();
@@ -318,6 +386,7 @@ public class Drawer {
         FrameProfiler.addCmd(FrameProfiler.CMD_BIND_INDEX, __c);
 
         boundIndexEpoch = Renderer.getBindingEpoch();
+        boundIndexBufferObject = indexBuffer;
         boundIndexBufferId = id;
         boundIndexBufferOffset = offset;
         boundIndexBufferType = indexType;

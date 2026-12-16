@@ -1,5 +1,7 @@
 package com.yuhan123.vulkanmod.render.chunk.util;
 
+import net.minecraft.util.math.MathHelper;
+
 /**
  * Thin vulcraft adaptation: drops the 1.21 {@code Direction} tables (only the
  * staged-out visibility graph used them) and keeps the small helpers the
@@ -34,5 +36,21 @@ public class Util {
 
         long r = l % alignment;
         return r != 0 ? l + alignment - r : l;
+    }
+
+    public static int posToSectionCoord(double pos) {
+        return MathHelper.floor(pos / 16.0);
+    }
+
+    public static int blockToSectionCoord(int blockCoord) {
+        return blockCoord >> 4;
+    }
+
+    public static int sectionToBlockCoord(int sectionCoord) {
+        return sectionCoord << 4;
+    }
+
+    public static int sectionToBlockCoord(int pos, int offset) {
+        return (pos << 4) + offset;
     }
 }

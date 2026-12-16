@@ -162,14 +162,12 @@ public class DisplayListManager {
         Integer internalId = glToInternal.get(glId);
         if (internalId == null) {
 //            if (dlLogs < 8) {
-//                com.yuhan123.vulkanmod.VulkanMod.LOGGER.info("[DLDBG] replayList glId={} -> NOT FOUND", glId);
 //                dlLogs++;
 //            }
             return;
         }
         DisplayList list = displayLists.get(internalId);
 //        if (dlLogs < 8) {
-//            com.yuhan123.vulkanmod.VulkanMod.LOGGER.info("[DLDBG] replayList glId={} internal={} draws={}",
 //                    glId, internalId, list != null ? list.draws.size() : -1);
 //            dlLogs++;
 //        }
@@ -222,8 +220,6 @@ public class DisplayListManager {
                 if (entLmLogs < 48) {
                     ++entLmLogs;
                     // VKProf.info() is a no-op (body commented out) - log directly.
-                    com.yuhan123.vulkanmod.VulkanMod.LOGGER.info(String.format("[VKPROF] ENTLM #%d (%.1f,%.1f)",
-                            entLmLogs, VRenderSystem.getLightmapU(), VRenderSystem.getLightmapV()));
                 }
                 FrameProfiler.onEntityDlReplay(System.nanoTime() - __t0);
             }
@@ -302,7 +298,6 @@ public class DisplayListManager {
         SCRATCH_MVP.set(SCRATCH_PV).mul(relative);
 
 //        if (repla;yLogs < 4) {
-//                com.yuhan123.vulkanmod.VulkanMod.LOGGER.info("[RPYDBG] count={} mode={} fmt={} curMV[3]={} rel[3]={} mvp[3]={}",
 //                        draw.vertexCount, draw.mode, draw.vertexFormat,
 //                        SCRATCH_MV.m30(), relative.m30(), SCRATCH_MVP.m30());
 //                replayLogs++

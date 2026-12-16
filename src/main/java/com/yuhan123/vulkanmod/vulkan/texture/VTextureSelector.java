@@ -61,6 +61,36 @@ public abstract class VTextureSelector {
         }
     }
 
+    /**
+     * Repoints every slot that still references {@code oldImage} at
+     * {@code newImage}.
+     *
+     * <p>A {@code GlTexture} reallocates whenever its size/format changes
+     * ({@code VkGlTexture.allocateImage} frees the old {@link VulkanImage} and
+     * builds a new one, so the old image view and sampler handles are destroyed).
+     * The selector, however, only stores the {@link VulkanImage} reference, and a
+     * draw that happens between the reallocation and the next {@code glBindTexture}
+     * would still hand the pipeline a destroyed view. That draws as nothing at all
+     * - which is why GUI panels and item slots can appear transparent while the
+     * world behind them is fine.
+     */
+    public static void replaceImage(VulkanImage oldImage, VulkanImage newImage) {
+        if (oldImage == null || newImage == null || oldImage == newImage)
+            return;
+
+        boolean changed = false;
+        for (int i = 0; i < SIZE; ++i) {
+            if (boundTextures[i] == oldImage) {
+                boundTextures[i] = newImage;
+                levels[i] = -1;
+                changed = true;
+            }
+        }
+
+        if (changed)
+            ++bindVersion;
+    }
+
     public static void bindImage(int i, VulkanImage texture, int level) {
         if (i < 0 || i > 7) {
             VulkanMod.LOGGER.error(String.format("On Texture binding: index %d out of range [0, %d]", i, SIZE - 1));
@@ -83,7 +113,7 @@ public abstract class VTextureSelector {
         texture.uploadSubTextureAsync(mipLevel, width, height, xOffset, yOffset, unpackSkipRows, unpackSkipPixels, unpackRowLength, buffer);
     }
 
-    public static int getTextureIdx(String name) {
+        public static int getTextureIdx(String name) {
         return switch (name) {
             case "Sampler0", "DiffuseSampler" -> 0;
             case "Sampler1" -> 1;
@@ -93,6 +123,12 @@ public abstract class VTextureSelector {
             case "Sampler5" -> 5;
             case "Sampler6" -> 6;
             case "Sampler7" -> 7;
+            // Terrain batches are recorded into the same command buffer as the
+            // HUD/GUI, but descriptor sets are updated at submit time. Reusing
+            // slot 0/1/2 meant a GUI atlas bound later in the frame overwrote
+            // the terrain sampler, which showed up as a flickering GUI atlas on
+            // the world. Terrain owns a private slot that vanilla never binds.
+            case "TerrainAtlas" -> 8;
             default -> throw new IllegalStateException("Unknown sampler name: " + name);
         };
     }

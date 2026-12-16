@@ -76,7 +76,17 @@ public class MemoryTypes {
             StagingBuffer stagingBuffer = Vulkan.getStagingBuffer();
             stagingBuffer.copyBuffer((int) size, src);
 
-            DeviceManager.getTransferQueue().copyBufferCmd(stagingBuffer.getId(), stagingBuffer.getOffset(), buffer.getId(), dstOffset, size);
+            // Upload synchronously. copyBufferCmd() only queues the copy on the
+            // *transfer* queue and returns its fence; nothing made the graphics
+            // queue wait for it, so any draw issued before the transfer completed
+            // read the destination as uninitialised - for an index buffer that
+            // means random vertex indices, i.e. GUI quads rasterised as thin
+            // fragments while their vertex data was perfectly correct. Device-local
+            // uploads through this path are rare (the handful of AutoIndexBuffers
+            // plus their growth reallocations), so a stall here costs nothing and
+            // buys the ordering that was missing.
+            DeviceManager.getTransferQueue().uploadBufferImmediate(
+                    stagingBuffer.getId(), stagingBuffer.getOffset(), buffer.getId(), dstOffset, size);
         }
 
         @Override

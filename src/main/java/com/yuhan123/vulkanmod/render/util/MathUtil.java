@@ -23,6 +23,20 @@ public class MathUtil {
         return v0 + t * (v1 - v0);
     }
 
+    // 1.12.2 MathHelper does not provide these three; keep the 1.13+ Mth semantics.
+
+    public static boolean equal(float a, float b) {
+        return java.lang.Math.abs(a - b) < 1.0E-5F;
+    }
+
+    public static int ceillog2(int value) {
+        return 32 - Integer.numberOfLeadingZeros(value - 1);
+    }
+
+    public static float atan2(float y, float x) {
+        return (float) java.lang.Math.atan2(y, x);
+    }
+
     // JOML Math util
 
     public static float transformX(Matrix4f mat, float x, float y, float z) {

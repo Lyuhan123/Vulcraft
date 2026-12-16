@@ -6,6 +6,7 @@ import com.yuhan123.vulkanmod.VulkanMod;
 import com.yuhan123.vulkanmod.gl.VkGlFramebuffer;
 import com.yuhan123.vulkanmod.render.util.FrameProfiler;
 import com.yuhan123.vulkanmod.vulkan.Renderer;
+import com.yuhan123.vulkanmod.vulkan.texture.VTextureSelector;
 import com.yuhan123.vulkanmod.vulkan.Vulkan;
 import net.minecraft.client.Minecraft;
 import net.minecraft.profiler.Profiler;
@@ -20,6 +21,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
@@ -44,6 +52,31 @@ public class MinecraftMixin {
      */
     @Unique private static boolean autoQuitFired = false;
     @Unique private static long autoQuitStart = 0;
+
+    /**
+     * Steady-state bench FPS warm-up. {@code BENCH_WARMUP=<seconds>} skips the
+     * first N seconds of the bench window (chunk streaming, compile, entity
+     * landing) before starting the FPS counter; the denominator also shifts to
+     * the warm-up end so the reported number is steady state, not a cold start.
+     * 0 = old behaviour (count from the first world frame).
+     */
+    @Unique private static final long BENCH_WARMUP_MILLIS = vulkanmod$benchWarmupMillis();
+
+    @Unique
+    private static long vulkanmod$benchWarmupMillis() {
+        String seconds = VulkanModConfig.get("BENCH_WARMUP");
+        if (seconds == null) {
+            return 0L;
+        }
+        try {
+            return Math.max(0L, Long.parseLong(seconds.trim())) * 1000L;
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
+    /** Set once the warm-up window has elapsed; 0 = still inside warm-up. */
+    @Unique private static long benchStart = 0;
     @Unique private static boolean autoTeleported = false;
     @Unique private static boolean sceneFrozen = false;
     @Unique private static boolean profileWindowStarted = false;
@@ -234,6 +267,28 @@ public class MinecraftMixin {
     @Unique
     private static void vulkanmod$injectBenchScene(Minecraft mc) {
         vulkanmod$injectBenchBlockWall(mc);
+
+        // BENCH_CMDS: semicolon-separated server commands, queued once when the
+        // player lands. Used for controlled lighting scenes (e.g. a leaf roof
+        // over a flat lawn) that must be identical on both harnesses.
+        final String cmds = VulkanModConfig.get("BENCH_CMDS");
+        if (cmds != null && mc.getIntegratedServer() != null) {
+            final MinecraftServer server = mc.getIntegratedServer();
+            for (String cmd : cmds.split(";")) {
+                final String one = cmd.trim();
+                if (one.isEmpty()) {
+                    continue;
+                }
+                server.addScheduledTask(() -> {
+                    try {
+                        server.getCommandManager().executeCommand(server, one);
+                        com.yuhan123.vulkanmod.VulkanMod.LOGGER.info("[VKPROF] BENCH_CMDS: {}", one);
+                    } catch (Throwable t) {
+                        com.yuhan123.vulkanmod.VulkanMod.LOGGER.error("[VKPROF] BENCH_CMDS failed: {}", one, t);
+                    }
+                });
+            }
+        }
 
         final String spec = VulkanModConfig.get("BENCH_CHEST");
         if (spec == null || mc.getIntegratedServer() == null) {
@@ -615,6 +670,104 @@ public class MinecraftMixin {
     @Unique private static boolean screenshotFired = false;
 
     /**
+     * OPEN_INV=1 (shot mode only): display the survival inventory right after
+     * the teleport, so the screenshot covers the GUI / slot / item-render path
+     * instead of just the world. Off by default, so bench runs are unchanged.
+     */
+    @Unique private static final boolean OPEN_INV = VulkanModConfig.getBool("OPEN_INV", false);
+
+    /**
+     * STRESS=1 (shot/bench mode only): replay GUI open/close cycles while the
+     * player runs laps through freshly streamed chunks, taking one PNG per
+     * step. A single static shot never triggered the crosshair-as-slot or the
+     * torn-triangle reports; this exercises texture/pipeline state churn and
+     * the staging-upload path repeatedly.
+     */
+    @Unique private static final boolean STRESS = VulkanModConfig.getBool("STRESS", false);
+    @Unique private static int stressStep = -1;
+
+    /** Wall-clock frame counter for the headless bench, independent of FrameProfiler. */
+    @Unique private static long benchFrames = 0;
+    @Unique private static final double[] STRESS_TIMES = {
+            6.0, 8.0, 9.0, 11.0, 12.0, 14.0, 15.0,
+            20.0, 25.0, 27.0, 28.0, 30.0, 31.0, 33.0, 34.0, 38.0, 41.0
+    };
+    @Unique private static final String[] STRESS_ACTIONS = {
+            "open_inv", "shot:inv1", "close", "shot:world1",
+            "open_creative", "shot:creative", "close",
+            "shot:run1",
+            "open_inv", "shot:inv_moving", "close", "shot:world2",
+            "open_menu", "shot:menu", "close",
+            "shot:run2", "shot:run3"
+    };
+
+    /**
+     * RDCKEY=2,6 -> grab a RenderDoc capture at those STRESS steps (1-based).
+     * The capture machinery itself lives in RenderDocCapture.
+     */
+    @Unique private static final String RDC_STEPS = rdcSteps();
+
+    @Unique
+    private static String rdcSteps() {
+        final String v = VulkanModConfig.get("RDCKEY");
+        return v == null ? "" : v.trim();
+    }
+
+    @Unique
+    private static void vulkanmod$stressTick(Minecraft mc) {
+        if (!STRESS || autoQuitStart == 0 || mc.player == null) {
+            return;
+        }
+        final double t = (System.currentTimeMillis() - autoQuitStart) / 1000.0;
+
+        // Two laps at r=70, ~15 s/lap. Constant teleports keep new sections
+        // streaming in, which is what the upload/segment bugs need to fire.
+        if (t >= 12.0 && t < 44.0) {
+            final double a = (t - 12.0) * 0.42;
+            final double x = 0.5 + 70.0 * Math.cos(a);
+            final double z = 0.5 + 70.0 * Math.sin(a);
+            final float yaw = (float) (Math.toDegrees(a) + 90.0);
+            mc.player.setLocationAndAngles(x, 90.0, z, yaw, 20.0f);
+            mc.player.setPositionAndUpdate(x, 90.0, z);
+        }
+
+        while (stressStep + 1 < STRESS_TIMES.length && t >= STRESS_TIMES[stressStep + 1]) {
+            stressStep++;
+            final String action = STRESS_ACTIONS[stressStep];
+            VulkanMod.LOGGER.info("[STRESS] t={} step {}/{} action={} screen={} pos=({},{},{})",
+                    String.format(java.util.Locale.ROOT, "%.1f", t), stressStep + 1,
+                    STRESS_TIMES.length, action,
+                    mc.currentScreen == null ? "none" : mc.currentScreen.getClass().getSimpleName(),
+                    String.format(java.util.Locale.ROOT, "%.1f", mc.player.posX),
+                    String.format(java.util.Locale.ROOT, "%.1f", mc.player.posY),
+                    String.format(java.util.Locale.ROOT, "%.1f", mc.player.posZ));
+
+            if (action.startsWith("shot:")) {
+                takeScreenshot(mc, action.substring(5));
+            } else if (action.equals("open_inv")) {
+                mc.player.openContainer = mc.player.inventoryContainer;
+                mc.displayGuiScreen(new net.minecraft.client.gui.inventory.GuiInventory(mc.player));
+            } else if (action.equals("open_creative")) {
+                mc.playerController.setGameType(net.minecraft.world.GameType.CREATIVE);
+                mc.displayGuiScreen(new net.minecraft.client.gui.inventory.GuiContainerCreative(mc.player));
+            } else if (action.equals("open_menu")) {
+                mc.displayGuiScreen(new net.minecraft.client.gui.GuiIngameMenu());
+            } else if (action.equals("close")) {
+                mc.displayGuiScreen(null);
+                if (mc.playerController.getCurrentGameType() == net.minecraft.world.GameType.CREATIVE) {
+                    mc.playerController.setGameType(net.minecraft.world.GameType.SURVIVAL);
+                }
+            }
+
+            if (!RDC_STEPS.isEmpty()
+                    && ("," + RDC_STEPS.replace(" ", "") + ",").contains("," + (stressStep + 1) + ",")) {
+                com.yuhan123.vulkanmod.render.util.RenderDocCapture.trigger(
+                        "step " + (stressStep + 1));
+            }
+        }
+    }
+
+    /**
      * PIN_CAMERA=1 re-applies the bench viewpoint every frame until
      * the shot fires, instead of only once at the teleport.
      *
@@ -635,6 +788,21 @@ public class MinecraftMixin {
 
     /** Viewpoint last applied, so PIN_CAMERA can re-apply the same one. */
     @Unique private static double[] pinnedViewpoint = null;
+
+    /**
+     * RDCFRAME=n (bench only): grab a RenderDoc capture once the steady-state
+     * frame counter reaches n. Unlike RDCKEY this needs no STRESS run, so the
+     * captured frame is the pinned-camera bench frame that the FPS numbers are
+     * measured on - the frame whose command list we want to inspect.
+     */
+    @Unique private static final int RDC_FRAME = VulkanModConfig.getInt("RDCFRAME", 0);
+
+    /**
+     * BENCH-ONLY: rotate the pinned viewpoint at a fixed angular speed so the
+     * dynamic bench exercises a changing view instead of a frozen one. Off by
+     * default; no production render path reads this flag.
+     */
+    @Unique private static final boolean SWEEP = VulkanModConfig.getBool("SWEEP", false);
 
     @Unique
     private static long vulkanmod$shotSeconds() {
@@ -669,6 +837,11 @@ public class MinecraftMixin {
      */
     @Unique
     private static void takeScreenshot(Minecraft mc) {
+        takeScreenshot(mc, "");
+    }
+
+    @Unique
+    private static void takeScreenshot(Minecraft mc, String suffix) {
         final int width = mc.displayWidth;
         final int height = mc.displayHeight;
 
@@ -704,7 +877,8 @@ public class MinecraftMixin {
                 throw new IOException("cannot create " + dir);
             }
 
-            File out = new File(dir, "vulkanmod-" + SHOT_TAG + ".png");
+            File out = new File(dir, "vulkanmod-" + SHOT_TAG
+                    + (suffix == null || suffix.isEmpty() ? "" : "_" + suffix) + ".png");
             ImageIO.write(image, "PNG", out);
 
             VKProf.info("[VKPROF] screenshot {}x{} meanRGB={} -> {}",
@@ -746,7 +920,6 @@ public class MinecraftMixin {
         Vulkan.ensureHiddenGLContext();
 
         Vulkan.initVulkan(Display.getWindow());
-        VulkanMod.LOGGER.info("Mixin succeed!" + Display.getWindow());
         Renderer.getInstance().beginFrame();
     }
 
@@ -852,6 +1025,13 @@ public class MinecraftMixin {
                     }
                     VKProf.info("[VKPROF] teleported to screenshot viewpoint ({}, {}, {} yaw={} pitch={})",
                             vp[0], vp[1], vp[2], vp[3], vp[4]);
+                    if (OPEN_INV && !STRESS) {
+                        // Mirrors the vanilla E-key path: the container must be
+                        // installed before GuiInventory builds its slots.
+                        mc.player.openContainer = mc.player.inventoryContainer;
+                        mc.displayGuiScreen(new net.minecraft.client.gui.inventory.GuiInventory(mc.player));
+                        VKProf.info("[VKPROF] inventory opened for screenshot");
+                    }
                 } else {
                     // Fixed position AND view angles: the rotation otherwise
                     // comes from whatever the save captured at exit, which
@@ -878,15 +1058,26 @@ public class MinecraftMixin {
             // command reports success and the entity draw load the bench exists
             // to reproduce is simply absent, which reads as "the change does
             // nothing" rather than "the bench is empty".
+            // FORCEFREEZE=1 (diagnostic): run the freeze even while the player is
+            // still airborne. PIN_CAMERA re-applies the viewpoint every frame, so
+            // the player never lands and the onGround gate below keeps the scene
+            // (and its mob set) from ever being created - the entity pass then
+            // just looks empty for reasons that have nothing to do with rendering.
             if (FREEZE_SCENE && autoTeleported && !sceneFrozen && mc.player != null
-                    && mc.player.onGround && mc.getIntegratedServer() != null) {
+                    && (mc.player.onGround || VulkanModConfig.getBool("FORCEFREEZE", false))
+                    && mc.getIntegratedServer() != null) {
                 sceneFrozen = true;
                 vulkanmod$freezeScene(mc);
             }
 
             // Pass 21: optional scene injection, once the player has landed.
+            // FORCEFREEZE bypasses the landing gate for the same reason it does
+            // above: PIN_CAMERA re-applies the viewpoint every frame, so the player
+            // never touches the ground and the injection would never run - a run
+            // asking for chests would silently get an empty scene.
             if (!benchChestPlaced && autoTeleported && mc.player != null
-                    && mc.player.onGround && mc.getIntegratedServer() != null) {
+                    && (mc.player.onGround || VulkanModConfig.getBool("FORCEFREEZE", false))
+                    && mc.getIntegratedServer() != null) {
                 benchChestPlaced = true;
                 vulkanmod$injectBenchScene(mc);
             }
@@ -906,23 +1097,64 @@ public class MinecraftMixin {
             if (autoQuitStart == 0) {
                 autoQuitStart = System.currentTimeMillis();
             } else {
+                // Steady-state FPS: skip the first BENCH_WARMUP seconds so chunk
+                // streaming / compile / entity landing frames do not drag the
+                // average. 0 means the old from-first-frame behaviour.
+                if (BENCH_WARMUP_MILLIS > 0) {
+                    if (benchStart == 0
+                            && System.currentTimeMillis() - autoQuitStart >= BENCH_WARMUP_MILLIS) {
+                        benchStart = System.currentTimeMillis();
+                        com.yuhan123.vulkanmod.render.util.BenchFrameTiming.reset(System.nanoTime());
+                    }
+                    if (benchStart == 0) {
+                        // still inside warm-up: do not count this frame
+                    } else {
+                        benchFrames++;
+                    }
+                } else {
+                    benchFrames++;
+                }
+                if (benchStart != 0
+                        && com.yuhan123.vulkanmod.render.util.BenchFrameTiming.enabled()) {
+                    com.yuhan123.vulkanmod.render.util.BenchFrameTiming.onFrame(System.nanoTime());
+                }
+                if (RDC_FRAME > 0 && benchFrames == RDC_FRAME) {
+                    com.yuhan123.vulkanmod.render.util.RenderDocCapture.trigger(
+                            "bench frame " + benchFrames);
+                }
+                // Stress: drive the GUI/lap script from a real per-frame hook.
+                if (STRESS) {
+                    vulkanmod$stressTick(mc);
+                }
+
                 // See PIN_CAMERA: hold the viewpoint still so the shot is a
                 // function of the render path and nothing else.
-                if (PIN_CAMERA && !screenshotFired && pinnedViewpoint != null && mc.player != null) {
+                if (PIN_CAMERA && !STRESS && !screenshotFired && pinnedViewpoint != null && mc.player != null) {
                     mc.player.setLocationAndAngles(pinnedViewpoint[0], pinnedViewpoint[1],
                             pinnedViewpoint[2], (float) pinnedViewpoint[3], (float) pinnedViewpoint[4]);
                     mc.player.setPositionAndUpdate(pinnedViewpoint[0], pinnedViewpoint[1],
                             pinnedViewpoint[2]);
                 }
 
-                if (SHOT_SECONDS > 0 && !screenshotFired
+                if (SWEEP && !STRESS && !screenshotFired && pinnedViewpoint != null && mc.player != null) {
+                    // 30 deg/s yaw sweep, anchored to the same clock as the bench
+                    // window so every repo/run sees the same camera trajectory.
+                    float yaw = (float) ((System.currentTimeMillis() - autoQuitStart) * 0.03f);
+                    mc.player.setLocationAndAngles(pinnedViewpoint[0], pinnedViewpoint[1],
+                            pinnedViewpoint[2], yaw, (float) pinnedViewpoint[4]);
+                    mc.player.setPositionAndUpdate(pinnedViewpoint[0], pinnedViewpoint[1],
+                            pinnedViewpoint[2]);
+                }
+
+                if (SHOT_SECONDS > 0 && !STRESS && !screenshotFired
                         && System.currentTimeMillis() - autoQuitStart > SHOT_SECONDS * 1000L) {
                     screenshotFired = true;
                     if (mc.player != null) {
                         // Self-report the exact camera the pixels were taken
                         // from: two runs whose lines differ are not comparable,
                         // and that is otherwise invisible in the PNGs.
-                        VKProf.info("[VKPROF] shot camera pos=({}, {}, {}) yaw={} pitch={} onGround={}",
+                        com.yuhan123.vulkanmod.VulkanMod.LOGGER.info(
+                                "[VKPROF] shot camera pos=({}, {}, {}) yaw={} pitch={} onGround={}",
                                 String.format("%.3f", mc.player.posX),
                                 String.format("%.3f", mc.player.posY),
                                 String.format("%.3f", mc.player.posZ),
@@ -938,6 +1170,23 @@ public class MinecraftMixin {
                     if (PROFILE_DUMP) {
                         dumpProfiler(mc);
                     }
+                    final long benchMs = benchStart != 0
+                            ? System.currentTimeMillis() - benchStart
+                            : System.currentTimeMillis() - autoQuitStart;
+                    final double fps = benchFrames * 1000.0 / Math.max(1L, benchMs);
+                    com.yuhan123.vulkanmod.VulkanMod.LOGGER.info(
+                            "[VKPROF] BENCH fps={} frames={} ms={} warmup={}s draws={} indices={} vertices={} (TERRAIN_BATCH={} REGION={} AREA={})",
+                            String.format("%.1f", fps), Long.valueOf(benchFrames), Long.valueOf(benchMs),
+                            Long.valueOf(BENCH_WARMUP_MILLIS / 1000L),
+                            Integer.valueOf(com.yuhan123.vulkanmod.render.chunk.buffer.DrawBuffers.lastFrameDraws),
+                            Long.valueOf(com.yuhan123.vulkanmod.render.chunk.buffer.DrawBuffers.lastFrameIndices),
+                            Long.valueOf(com.yuhan123.vulkanmod.render.chunk.buffer.DrawBuffers.lastFrameVertices),
+                            Boolean.valueOf(VulkanModConfig.getBool("TERRAIN_BATCH", false)),
+                            Boolean.valueOf(VulkanModConfig.getBool("TERRAIN_REGION", false)),
+                            Boolean.valueOf(VulkanModConfig.getBool("TERRAIN_AREA", false)));
+                    com.yuhan123.vulkanmod.render.util.BenchFrameTiming.dump("github");
+                    com.yuhan123.vulkanmod.render.util.PhaseProfiler.dump();
+                    com.yuhan123.vulkanmod.render.chunk.build.task.ChunkDiag.dump();
                     VKProf.info("[VKPROF] auto-quit after {}s in world", BENCH_MILLIS / 1000L);
                     mc.shutdown();
                 }

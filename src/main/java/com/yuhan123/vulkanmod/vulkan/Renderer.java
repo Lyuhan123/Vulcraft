@@ -2,6 +2,7 @@ package com.yuhan123.vulkanmod.vulkan;
 
 import com.yuhan123.vulkanmod.config.VulkanModConfig;
 import com.yuhan123.vulkanmod.render.PipelineManager;
+import com.yuhan123.vulkanmod.render.chunk.WorldRenderer;
 import com.yuhan123.vulkanmod.render.chunk.buffer.UploadManager;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
@@ -79,6 +80,21 @@ public class Renderer {
     }
 
     private final Set<Pipeline> usedPipelines = new ObjectOpenHashSet<>();
+
+    /**
+     * Every pipeline that has ever been bound, i.e. that owns descriptor sets in
+     * the per-frame pools.
+     *
+     * <p>Reset has to cover this whole set, not just the previous frame's
+     * {@link #usedPipelines}: a pipeline that is used intermittently (the "item"
+     * one only exists while a container GUI is open) is absent from the previous
+     * frame, so its {@code DescriptorSets} for the current frame index keeps the
+     * {@code currentIdx} of the last time it ran and the next bind can decide its
+     * cached view/sampler still match and rebind an old set from a pool that has
+     * since been recycled - which samples a freed image (the panel showing the
+     * world framebuffer was exactly that).
+     */
+    private final Set<Pipeline> knownPipelines = new ObjectOpenHashSet<>();
     private Pipeline boundPipeline;
     private long boundPipelineHandle;
 
@@ -141,11 +157,23 @@ public class Renderer {
     private Pipeline pushConstantPipeline;
     private int pushConstantEpoch = -1;
 
+    private static Boolean pushDedupEnabled;
+
+    /** Lazy so a static initializer cannot freeze this before config is read. */
+    private static boolean pushDedup() {
+        Boolean enabled = pushDedupEnabled;
+        if (enabled == null) {
+            enabled = VulkanModConfig.getBool("PUSHDEDUP", true);
+            pushDedupEnabled = enabled;
+        }
+        return enabled;
+    }
+
     public static int getBindingEpoch() {
         return bindingEpoch;
     }
 
-    private static void invalidateBindingState() {
+    public static void invalidateBindingState() {
         bindingEpoch++;
     }
 
@@ -458,6 +486,9 @@ public class Renderer {
     }
 
     public void preInitFrame() {
+        // Close a pending RenderDoc capture exactly at the frame boundary, so the
+        // frame it saves is complete (ending mid-frame saved a truncated one).
+        com.yuhan123.vulkanmod.render.util.RenderDocCapture.endIfPending();
 //        Profiler p = Profiler.getMainProfiler();
 //        p.pop();
 //        p.round();
@@ -470,10 +501,33 @@ public class Renderer {
         }
         lastReset = currentFrame;
 
+        // Ring-slot reuse must not begin before the GPU is finished with the
+        // previous submission that used this slot. Without this wait the CPU
+        // rewinds (and then overwrites) the per-frame vertex/index buffers while
+        // the GPU is still reading them, so a chunk/GUI draw can end up
+        // consuming the next frame's bytes: torn triangles, the cloud layer
+        // smeared into vertical streaks, and inventory slots showing a
+        // stretched column of the block atlas. The fence is created signaled, so
+        // the first pass costs nothing and the steady state only blocks when
+        // the GPU really is behind.
+        vkWaitForFences(device, inFlightFences.get(currentFrame), true, VUtil.UINT64_MAX);
+
+        // Rewind this frame's staging buffer HERE, after the fence proves the
+        // GPU is done with the upload batch submitted by this slot three frames
+        // ago, but before any new terrain bytes are copied into it. Resetting
+        // it in beginFrame() (which runs immediately after this method) used to
+        // clear the staging bytes of the upload we just recorded, so the later
+        // texture uploads overwrote them before the transfer queue executed
+        // the copy. The vertex buffer then received texture pixels instead of
+        // terrain geometry - item-atlas fragments glued onto chunks.
+        if (!ImageUploadHelper.INSTANCE.hasPendingCommands()) {
+            Vulkan.getStagingBuffer().reset();
+        }
+
         drawer.resetBuffers(currentFrame);
 
-//        WorldRenderer.getInstance().uploadSections();
-//        UploadManager.INSTANCE.submitUploads();
+        WorldRenderer.getInstance().uploadSections();
+        UploadManager.INSTANCE.submitUploads();
     }
 
     public void beginFrame() {
@@ -489,10 +543,10 @@ public class Renderer {
 
             if (getSwapChain().getWidth() == 0 && getSwapChain().getHeight() == 0) {
                 skipRendering = true;
-//                Minecraft.getInstance().noRender = true;
+//                Minecraft.getMinecraft().noRender = true;
             } else {
                 skipRendering = false;
-//                Minecraft.getInstance().noRender = false;
+//                Minecraft.getMinecraft().noRender = false;
             }
         }
 
@@ -515,20 +569,9 @@ public class Renderer {
         // render pass.
         com.yuhan123.vulkanmod.gl.VkGlTexture.rebuildPendingMipmaps();
 
-        // This frame slot's staging buffer was filled the last time this slot
-        // rendered (3 frames ago). Its upload batch was submitted BEFORE the
-        // fence we just waited on, on the same queue, so the GPU is guaranteed
-        // to be done with it and the buffer can be rewound here. Deferring the
-        // reset to this point is what lets uploads run asynchronously instead
-        // of stalling the pipeline at the end of every frame.
-        //
-        // If uploads were recorded while no frame was being rendered, that batch
-        // is still open and still references this buffer - leave it alone and
-        // let it be flushed normally (it grows until the staging buffer wraps,
-        // which flushes it).
-        if (!ImageUploadHelper.INSTANCE.hasPendingCommands()) {
-            Vulkan.getStagingBuffer().reset();
-        }
+        // Staging is rewound in preInitFrame(), before this frame's terrain
+        // uploads. Do not reset it here: preInitFrame() has already recorded
+        // and submitted the transfer copies that reference these bytes.
 
 //        p.pop();
 //        p.push("Begin_rendering");
@@ -596,8 +639,13 @@ public class Renderer {
         invalidateBindingState();
 
         recordingCmds = true;
-        mainPass.begin(commandBuffer, stack);
 
+        // The timestamp query pools have to be reset BEFORE the render pass
+        // starts: vkCmdResetQueryPool is not legal inside an active render pass
+        // (validation: "It is invalid to issue this call inside an active
+        // VkRenderPass"). The driver is free to ignore it there, which leaves
+        // last frame's query slots in place and makes the profiler report stale
+        // timings.
         long __c1 = FrameProfiler.start();
         vkCmdResetQueryPool(commandBuffer, gpuQueryPools[currentFrame], 0, GPU_QUERY_COUNT);
         FrameProfiler.addCmd(FrameProfiler.CMD_OTHER, __c1);
@@ -608,6 +656,9 @@ public class Renderer {
             FrameProfiler.addCmd(FrameProfiler.CMD_OTHER, __cd);
             gpuDrawQueryCount[currentFrame] = 0;
         }
+
+        mainPass.begin(commandBuffer, stack);
+
         long __c2 = FrameProfiler.start();
         writeGpuTimestamp(commandBuffer, GPU_TS_MAIN);
         FrameProfiler.addCmd(FrameProfiler.CMD_OTHER, __c2);
@@ -616,6 +667,7 @@ public class Renderer {
     }
 
     public void endFrame() {
+        com.yuhan123.vulkanmod.render.util.PhaseProfiler.frame();
         if (skipRendering || !recordingCmds) {
             FrameProfiler.endFrame();
             return;
@@ -664,6 +716,15 @@ public class Renderer {
             submitInfo.pWaitDstStageMask(stack.ints(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT));
             submitInfo.pSignalSemaphores(stack.longs(renderFinishedSemaphores.get(imageIndex)));
             submitInfo.pCommandBuffers(stack.pointers(currentCmdBuffer));
+
+            // UPLOADSYNC: the transfer queue has no signal semaphore and this
+            // queue has no wait semaphore for it, so without a CPU fence wait
+            // the draws can read vertex buffers the uploads have not written
+            // yet. GUI/entity data is host-mapped and unaffected; terrain is
+            // device-local and is the only layer that shows the artefact.
+            if (com.yuhan123.vulkanmod.config.VulkanModConfig.getBool("UPLOADSYNC", true)) {
+                Synchronization.INSTANCE.waitUploadFences();
+            }
 
             vkResetFences(device, inFlightFences.get(currentFrame));
 
@@ -788,6 +849,7 @@ public class Renderer {
 
     public void addUsedPipeline(Pipeline pipeline) {
         usedPipelines.add(pipeline);
+        knownPipelines.add(pipeline);
     }
 
     public void removeUsedPipeline(Pipeline pipeline) {
@@ -809,7 +871,7 @@ public class Renderer {
     private void resetDescriptors() {
         invalidateBindingState();
 
-        for (Pipeline pipeline : usedPipelines) {
+        for (Pipeline pipeline : knownPipelines) {
             pipeline.resetDescriptorPool(currentFrame);
         }
 
@@ -874,7 +936,7 @@ public class Renderer {
         // destroyed with the old swapchain.
         PipelineState.clearStateCache();
         this.onResizeCallbacks.forEach(Runnable::run);
-//        ((WindowAccessor) (Object) Minecraft.getInstance().getWindow()).getEventHandler().resizeDisplay();
+//        ((WindowAccessor) (Object) Minecraft.getMinecraft().getWindow()).getEventHandler().resizeDisplay();
 
         currentFrame = 0;
     }
@@ -1025,7 +1087,8 @@ public class Renderer {
         //  - the epoch, because a (re)begun command buffer has no push-constant
         //    state at all (see Renderer.getBindingEpoch), and
         //  - the pipeline, because a different layout means a different range.
-        if (pushConstantEpoch == getBindingEpoch()
+        if (pushDedup()
+                && pushConstantEpoch == getBindingEpoch()
                 && pushConstantPipeline == pipeline
                 && pushConstantShadowSize == size
                 && memEquals(pushConstantShadow, ptr, size)) {
@@ -1236,9 +1299,29 @@ public class Renderer {
         FrameProfiler.addCmd(FrameProfiler.CMD_SET_VIEWPORT, __c);
     }
 
+    /**
+     * GL_SCISSOR_TEST enable state.
+     *
+     * <p>Vulkan's scissor is dynamic command-buffer state: whatever rectangle was
+     * set last applies until it is changed. GL, by contrast, only applies the
+     * scissors rectangle while GL_SCISSOR_TEST is enabled. Ignoring that
+     * difference meant the last glScissor() call of a screen stayed in effect
+     * after the screen closed - so the next screen's panel background (drawn
+     * before anything re-set the scissors) was clipped to that stale rectangle
+     * and the world showed through, while everything drawn inside it looked
+     * fine. That is exactly the "first open is correct, second is corrupt"
+     * pattern this port suffered from.
+     */
+    public static boolean scissorTestEnabled;
+
     public static void setScissor(int x, int y, int width, int height) {
         if (INSTANCE.boundFramebuffer == null)
             return;
+
+        if (!scissorTestEnabled) {
+            // GL semantics: the rectangle is recorded but not applied.
+            return;
+        }
 
         try (MemoryStack stack = stackPush()) {
             int framebufferHeight = INSTANCE.boundFramebuffer.getHeight();

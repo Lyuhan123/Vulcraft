@@ -3,6 +3,7 @@ package com.yuhan123.vulkanmod.gl;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.IntBuffer;
 
 import it.unimi.dsi.fastutil.ints.Int2ReferenceOpenHashMap;
 import com.yuhan123.vulkanmod.vulkan.Renderer;
@@ -351,5 +352,16 @@ public class VkGlFramebuffer {
 
         this.framebuffer = null;
         this.renderPass = null;
+    }
+
+
+    public static void deleteFramebuffers(IntBuffer ids) {
+        if (ids == null) {
+            return;
+        }
+
+        for (int i = ids.position(); i < ids.limit(); i++) {
+            deleteFramebuffer(ids.get(i));
+        }
     }
 }

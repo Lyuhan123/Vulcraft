@@ -51,6 +51,8 @@ public final class VulkanModConfig {
      * triggers a load first: a final field could be observed before the file was
      * parsed and would then report the default forever.
      */
+    public static int builderThreads = 0;
+    public static boolean uniqueOpaqueLayer = true;
     private static volatile boolean profiling = false;
 
     public static boolean profiling() {

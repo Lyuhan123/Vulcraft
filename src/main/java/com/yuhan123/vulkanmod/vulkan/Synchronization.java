@@ -18,6 +18,13 @@ public class Synchronization {
     private final LongBuffer fences;
     private int idx = 0;
 
+    /** Fences for transfer-queue uploads only. Graphics submission must wait
+     *  these before it reads the buffers the transfers wrote: the two queues
+     *  have no semaphore between them, and a CPU-side fence checked much later
+     *  does not order GPU execution. */
+    private final LongBuffer uploadFences = MemoryUtil.memAllocLong(ALLOCATION_SIZE);
+    private int uploadIdx = 0;
+
     private ObjectArrayList<CommandPool.CommandBuffer> commandBuffers = new ObjectArrayList<>();
 
     Synchronization(int allocSize) {
@@ -39,6 +46,21 @@ public class Synchronization {
 
         fences.put(idx, fence);
         idx++;
+    }
+
+    public synchronized void addUploadFence(long fence) {
+        if (this.uploadIdx == ALLOCATION_SIZE)
+            waitUploadFences();
+        this.uploadFences.put(this.uploadIdx++, fence);
+    }
+
+    public synchronized void waitUploadFences() {
+        if (this.uploadIdx == 0)
+            return;
+        this.uploadFences.limit(this.uploadIdx);
+        vkWaitForFences(Vulkan.getVkDevice(), this.uploadFences, true, VUtil.UINT64_MAX);
+        this.uploadFences.limit(ALLOCATION_SIZE);
+        this.uploadIdx = 0;
     }
 
     public synchronized void waitFences() {

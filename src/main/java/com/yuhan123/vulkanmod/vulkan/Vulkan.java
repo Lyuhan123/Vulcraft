@@ -44,9 +44,10 @@ public class Vulkan {
      * Validation layers are a development aid and cost several microseconds
      * per vkCmd* call - with ~2000 draws per frame they were the single largest
      * FPS cost (draw recording alone was ~17ms of the frame). Off by default;
-     * re-enable with -Dvulkanmod.validationLayers=true.
+     * turn on with -Dvulkanmod.validationLayers=true.
      */
-    public static final boolean ENABLE_VALIDATION_LAYERS = false;
+    public static final boolean ENABLE_VALIDATION_LAYERS =
+            Boolean.getBoolean("vulkanmod.validationLayers");
 
     //    public static final boolean DYNAMIC_RENDERING = true;
     public static final boolean DYNAMIC_RENDERING = false;
@@ -81,17 +82,22 @@ public class Vulkan {
 
         VkDebugUtilsMessengerCallbackDataEXT callbackData = VkDebugUtilsMessengerCallbackDataEXT.create(pCallbackData);
 
-        String s;
-        if ((messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0) {
-            s = "\u001B[31m" + callbackData.pMessageString();
-        } else {
-            s = callbackData.pMessageString();
-        }
+        String s = callbackData.pMessageString();
 
-        System.err.println(s);
+        // Validation output is enormous under a full frame (thousands of draws),
+        // and a stall in the callback shows up as a hang. Cap it and route it to
+        // the normal log so runClient captures it in latest.log.
+        final boolean err = (messageSeverity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0;
+        if (err && vvlMessages < VVL_MESSAGE_CAP) {
+            vvlMessages++;
+            com.yuhan123.vulkanmod.VulkanMod.LOGGER.warn("[VVL-ERR] {}", s);
+        }
 
         return VK_FALSE;
     }
+
+    private static int vvlMessages;
+    private static final int VVL_MESSAGE_CAP = 600;
 
     private static int createDebugUtilsMessengerEXT(VkInstance instance, VkDebugUtilsMessengerCreateInfoEXT createInfo,
                                                     VkAllocationCallbacks allocationCallbacks, LongBuffer pDebugMessenger) {
@@ -240,7 +246,9 @@ public class Vulkan {
 
         SamplerManager.cleanUp();
         DeviceManager.destroy();
-        destroyDebugUtilsMessengerEXT(instance, debugMessenger, null);
+        if (ENABLE_VALIDATION_LAYERS && debugMessenger != 0L) {
+            destroyDebugUtilsMessengerEXT(instance, debugMessenger, null);
+        }
         KHRSurface.vkDestroySurfaceKHR(instance, surface, null);
         vkDestroyInstance(instance, null);
     }

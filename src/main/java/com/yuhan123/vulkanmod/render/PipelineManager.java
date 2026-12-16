@@ -1,27 +1,22 @@
 package com.yuhan123.vulkanmod.render;
 
-import com.google.gson.JsonObject;
 import com.yuhan123.vulkanmod.VulkanMod;
 import com.yuhan123.vulkanmod.render.shader.ShaderInstance;
-import com.yuhan123.vulkanmod.render.shader.ShaderLoadUtil;
 
 import com.yuhan123.vulkanmod.render.shader.VkUniform;
+import com.yuhan123.vulkanmod.render.vertex.CustomVertexFormat;
+import com.yuhan123.vulkanmod.render.vertex.TerrainRenderType;
 import com.yuhan123.vulkanmod.vulkan.shader.GraphicsPipeline;
 import com.yuhan123.vulkanmod.vulkan.shader.Pipeline;
 import com.yuhan123.vulkanmod.vulkan.util.MappedBuffer;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.client.resources.FileResourcePack;
 import net.minecraft.client.resources.FolderResourcePack;
 import net.minecraft.client.resources.IResourcePack;
-import net.minecraftforge.fml.common.Loader;
-import net.minecraftforge.fml.common.asm.FMLSanityChecker;
 import org.lwjgl.system.MemoryUtil;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
-import java.net.URL;
 import java.nio.ByteBuffer;
 import java.security.CodeSource;
 import java.util.HashMap;
@@ -39,25 +34,26 @@ public abstract class PipelineManager {
     static GraphicsPipeline blockPipeline, itemPipeline, particlePipeline, positionPipeline,
             positionColorPipeline, positionNormalPipeline, positionTexPipeline, positionTexColorPipeline,
             positionTexColorNormalPipeline, positionTexLightmapColorPipeline, positionTexNormalPipeline,
-            blitPipeline;
-    private static Function<VertexFormat, GraphicsPipeline> shaderGetter;
+            blitPipeline, terrainShaderEarlyZ, terrainShader;
+    private static Function<TerrainRenderType, GraphicsPipeline> shaderGetter;
     private final static Map<VertexFormat, ShaderInstance> shaderMap = new HashMap<>();
     public final static VertexFormat blitFormat = new VertexFormat();
+    public static VertexFormat terrainVertexFormat;
 
-//    public static void setTerrainVertexFormat(VertexFormat format) {
-//        terrainVertexFormat = format;
-//    }
+    public static void setTerrainVertexFormat(VertexFormat format) {
+        terrainVertexFormat = format;
+    }
 
     public static void init() {
-//        setTerrainVertexFormat(CustomVertexFormat.COMPRESSED_TERRAIN);
+        setTerrainVertexFormat(CustomVertexFormat.COMPRESSED_TERRAIN);
         createCorePipelines();
-//        setDefaultShader();
+        setDefaultShader();
 //        ThreadBuilderPack.defaultTerrainBuilderConstructor();
     }
 
     public static void setDefaultShader() {
-//        setShaderGetter(POSITION_TEX_COLOR);
-//                vertexFormat -> vertexFormat == TerrainRenderType.TRANSLUCENT ? terrainShaderEarlyZ : terrainShader);
+        setShaderGetter(
+                renderType -> renderType == TerrainRenderType.TRANSLUCENT ? terrainShaderEarlyZ : terrainShader);
     }
 
     private static IResourcePack createResourcePack(File file)
@@ -95,6 +91,8 @@ public abstract class PipelineManager {
         positionTexLightmapColorPipeline = createPipeline("position_tex_lightmap_color", POSITION_TEX_LMAP_COLOR);
         positionTexNormalPipeline = createPipeline("position_tex_normal", POSITION_TEX_NORMAL);
         blitPipeline = createPipeline("blit", blitFormat);
+        terrainShaderEarlyZ = createPipeline("terrain_earlyz", terrainVertexFormat);
+        terrainShader = createPipeline("terrain", terrainVertexFormat);
     }
 
 
@@ -196,8 +194,8 @@ public abstract class PipelineManager {
         }
     }
 
-    public static GraphicsPipeline getTerrainShader(VertexFormat vertexFormat) {
-        return shaderGetter.apply(vertexFormat);
+    public static GraphicsPipeline getTerrainShader(TerrainRenderType rendertype) {
+        return shaderGetter.apply(rendertype);
     }
 
     /** The terrain (chunk) pipeline. */
@@ -205,7 +203,7 @@ public abstract class PipelineManager {
         return blockPipeline;
     }
 
-    public static void setShaderGetter(Function<VertexFormat, GraphicsPipeline> consumer) {
+    public static void setShaderGetter(Function<TerrainRenderType, GraphicsPipeline> consumer) {
         shaderGetter = consumer;
     }
 

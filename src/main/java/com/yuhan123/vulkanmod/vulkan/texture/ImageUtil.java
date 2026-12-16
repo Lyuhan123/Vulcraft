@@ -57,6 +57,7 @@ public abstract class ImageUtil {
 
         final long __cmd = com.yuhan123.vulkanmod.render.util.FrameProfiler.texStart();
         vkCmdCopyBufferToImage(commandBuffer, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+        com.yuhan123.vulkanmod.render.util.FrameProfiler.onCopyCmd();
         com.yuhan123.vulkanmod.render.util.FrameProfiler.addTexStage(
                 __cmd, com.yuhan123.vulkanmod.render.util.FrameProfiler.TEX_CP_CMD);
     }
@@ -521,6 +522,52 @@ public abstract class ImageUtil {
             // stale TRANSFER_DST oldLayout (the very mismatch we just fixed)
             // on the renderer's command buffer.
             image.setCurrentLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+            long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
+
+            vkWaitForFences(DeviceManager.vkDevice, fence, true, VUtil.UINT64_MAX);
+        }
+    }
+
+    public static void copyImage(VulkanImage src, int srcLevel, int srcX, int srcY,
+                                 VulkanImage dst, int dstLevel, int dstX, int dstY,
+                                 int width, int height) {
+        ImageUploadHelper.INSTANCE.flushUploads();
+
+        try (MemoryStack stack = stackPush()) {
+
+            CommandPool.CommandBuffer commandBuffer = DeviceManager.getGraphicsQueue().beginCommands();
+
+            src.transitionImageLayout(stack, commandBuffer.getHandle(),
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            dst.transitionImageLayout(stack, commandBuffer.getHandle(),
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+
+            VkImageCopy.Buffer region = VkImageCopy.calloc(1, stack);
+            region.srcSubresource()
+                  .aspectMask(src.aspect)
+                  .mipLevel(srcLevel)
+                  .baseArrayLayer(0)
+                  .layerCount(1);
+            region.srcOffset().set(srcX, srcY, 0);
+            region.dstSubresource()
+                  .aspectMask(dst.aspect)
+                  .mipLevel(dstLevel)
+                  .baseArrayLayer(0)
+                  .layerCount(1);
+            region.dstOffset().set(dstX, dstY, 0);
+            region.extent().set(width, height, 1);
+
+            vkCmdCopyImage(commandBuffer.getHandle(), src.getId(),
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.getId(),
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, region);
+
+            // Both images are sampled again after the copy; restore the layout
+            // the sampler expects (transitionImageLayout updates the tracker).
+            src.transitionImageLayout(stack, commandBuffer.getHandle(),
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            dst.transitionImageLayout(stack, commandBuffer.getHandle(),
+                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
             long fence = DeviceManager.getGraphicsQueue().submitCommands(commandBuffer);
 

@@ -314,6 +314,19 @@ def copyResourcesToClasses = tasks.register('copyResourcesToClasses', Copy) {
     dependsOn processResources
 }
 tasks.named('runClient') { dependsOn copyResourcesToClasses }
+
+// Development helper: print the exact runtime classpath of runClient so a
+// launcher outside gradle (RenderDoc captures) can reproduce the command line
+// without scraping it out of the -i log, which truncates it.
+tasks.register('dumpRunClasspath') {
+    doLast {
+        def t = tasks.getByName('runClient')
+        def cp = t.classpath.files.collect { it.absolutePath }.join(';')
+        new File(project.rootDir, 'build/run_classpath.txt').text = cp
+        println "CLASSPATH_ENTRIES=" + t.classpath.files.size()
+        println "CLASSPATH_CHARS=" + cp.length()
+    }
+}
 tasks.named('runServer') { dependsOn copyResourcesToClasses }
 
 apply from: 'gradle/scripts/publishing.gradle'
